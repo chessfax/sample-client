@@ -1,7 +1,8 @@
 // A small stand-in for the Relay, for tests only: protocol v3.0 as protocol.md states it, for the
 // requests and rules this client uses, on node:http with a minimal WebSocket server. It is not the
-// Relay (github.com/chessfax/relay) and checks far less. It records the raw request line of every
-// request it receives, so a test can check that no id ever reached a path.
+// Relay (github.com/chessfax/relay) and checks far less: README.md, "What the fake relay does not
+// check", lists the difference. It records the raw request line of every request it receives, so a
+// test can check that no id ever reached a path.
 
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -87,6 +88,25 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     if (![1, 2, 3].includes(major)) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
     if (major !== 3) refuse(400, "bad_request");
   };
+  const checkPin = (v) => {
+    if (typeof v !== "string" || !/^\d+\.\d+$/.test(v)) refuse(400, "bad_request");
+    if (!["1", "2", "3"].includes(v.split(".")[0])) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
+  };
+  /** Step 9 of "Order of checks (v3)": a missing id is 400, a malformed one 404, before the bearer. */
+  const checkGameId = (gameId) => {
+    if (gameId === undefined) refuse(400, "bad_request");
+    if (typeof gameId !== "string" || !HEX64.test(gameId)) refuse(404, "game_not_found");
+  };
+  /** Step 10: the append body's own format, before the bearer and before the Game is asked. */
+  const checkAppendBody = (body) => {
+    const KINDS = ["move", "resign", "drawOffer", "drawAccept", "drawDecline", "timeResult"];
+    if (!Number.isInteger(body.seq) || !Number.isInteger(body.ply) || !KINDS.includes(body.kind)) refuse(400, "bad_request");
+    if (typeof body.hash !== "string" || !HEX64.test(body.hash)) refuse(400, "bad_request");
+    if (body.kind === "move" && !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(body.uci ?? "")) refuse(400, "bad_request");
+    const carriesResult = (body.kind === "move" && body.end === true) || body.kind === "timeResult";
+    if (carriesResult !== (body.result !== undefined)) refuse(400, "bad_request");
+    if (body.result !== undefined && !["1-0", "0-1", "1/2-1/2"].includes(body.result)) refuse(400, "bad_request");
+  };
   const checkTimeControl = (tc) => {
     if (!tc || typeof tc.kind !== "string") refuse(400, "bad_request");
     if (tc.kind !== "correspondence") refuse(400, "unsupported_time_control");
@@ -156,7 +176,6 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     if (kind === "move") {
       if (ply !== latestPly + 1) refuse(400, "bad_request");
       if (side !== toMove) refuse(403, "not_your_turn");
-      if (end && !result) refuse(400, "bad_request");
     } else if (ply !== latestPly) refuse(400, "bad_request");
     if (kind === "drawOffer") {
       if (side === toMove || latestPly === 0) refuse(403, "not_your_turn");
@@ -218,7 +237,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       return { status: 200, body: { v: game.v, gameId: game.gameId, side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now() } };
     },
     cancel: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
+      checkGameId(body.gameId);
       if (bearer === null) refuse(401, "bad_seat_secret");
       const game = gameFor(body.gameId);
       if (sideOf(game, bearer) !== game.creator) refuse(401, "bad_seat_secret");
@@ -242,17 +261,17 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       return { status: 200, body: { results } };
     },
     append: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
-      if (!HEX64.test(body.gameId)) refuse(404, "game_not_found");
+      checkGameId(body.gameId);
+      checkAppendBody(body);
       if (bearer === null) refuse(401, "bad_seat_secret");
       const game = gameFor(body.gameId);
       const side = sideOf(game, bearer) ?? refuse(401, "bad_seat_secret");
       return append(game, side, body);
     },
     ticket: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
-      const game = gameFor(body.gameId);
+      checkGameId(body.gameId);
       if (bearer === null) refuse(401, "bad_seat_secret");
+      const game = gameFor(body.gameId);
       const side = sideOf(game, bearer) ?? refuse(401, "bad_seat_secret");
       if (game.startedAt === null) refuse(409, "game_not_started");
       const ticket = randomBytes(100).toString("base64url");
@@ -313,8 +332,9 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
 
   const server = createServer(async (req, res) => {
     requests.push({ method: req.method, url: req.url });
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
     const answer = (status, body) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
@@ -331,18 +351,17 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
         refusals.delete(`${req.method} ${path}`);
         refuse(...injected);
       }
-      if (raw.length > 4096) refuse(413, "body_too_large");
+      if (bytes.length > 4096) refuse(413, "body_too_large");
       let body = null;
       if (req.method === "POST") {
         try {
-          body = JSON.parse(raw);
+          body = JSON.parse(bytes.toString("utf8"));
         } catch {
           refuse(400, "bad_request");
         }
         if (body === null || typeof body !== "object" || Array.isArray(body)) refuse(400, "bad_request");
-        if (handler === "append") {
-          if (typeof body.v !== "string" || ![1, 2, 3].includes(Number(body.v.split(".")[0]))) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
-        } else checkV(body.v);
+        if (handler === "append") checkPin(body.v);
+        else checkV(body.v);
       }
       const { status, body: out } = handlers[handler](body, bearerOf(req));
       answer(status, out);

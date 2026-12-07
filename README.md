@@ -143,6 +143,55 @@ CHESSFAX_TEST_RELAY=http://localhost:8787 npm test
 
 Against a real relay the test cannot seal a Log Day, so it skips the Public Log steps.
 
+## What the fake relay does not check
+
+`test/fake-relay.js` stands in for the Relay so that the tests need no network. These rules of
+`protocol/protocol.md` it does not enforce, so a test that passes against it proves nothing about
+them:
+
+- **Time.** No Deadline, no `time_up`, no Outage Grace or Heartbeat, no Fail-safe. A Game closes by
+  time only when a test calls `closeByTime()`, and the `deadline` it returns is never enforced.
+- **`timeResult`.** It checks `game_not_over`, `game_closed` once one is stored, and that `result` is
+  the win of the side that did not run out or a draw. It does not refuse a `timeResult` on a v1
+  Game, and it never closes an open Game whose Deadline has passed.
+- **The v1 entry format and claims.** It makes no Game pinned `"1.0"`, so it never reads a v1 append
+  or a `claim`.
+- **Rematch and Contact kinds.** `rematchOffer`, `rematchAccept`, `rematchDecline` and
+  `contactOffer` get `400 bad_request`.
+- **`log_full`.** No limit of 2,000 entries.
+- **A Move's `result`.** It does not check that it is a win for the mover or a draw.
+- **Idempotent re-append.** It compares `side`, `kind`, `uci`, `hash`, `ply` and `result`, not
+  `contact`.
+- **Join, Contact Invites, find.** `POST /v3/games/join`, the four `/v3/contact-invites/` requests
+  and `POST /v3/find` get `404 not_found`. `"invite": "token"` is accepted, and no join token is
+  returned.
+- **Pins.** `gameV` may be `"2.0"` or `"3.0"`, and a `"3.0"` Game is played as a `"2.0"` one.
+  `version_mismatch` arises only on an append. The Matchmaker always pins `"2.0"`.
+- **Rate limits.** No `429` and no `Retry-After`.
+- **The byte limit.** It counts the bytes it reads. It does not read `Content-Length` first.
+- **The transport.** No HTTPS and no `426 upgrade_required`, no `PrivateToken`, no `4004` close.
+- **The live ticket.** 100 random bytes kept in memory, of the right length and canonical form, not
+  AES-256-GCM under a key that can be replaced. A ticket fails only when a test calls
+  `forgetTickets()` or after 60 seconds.
+- **Retention, Forgetting, redaction.** None.
+
+It also does things the protocol does not state:
+
+- It seals a Log Day only when a test calls `seal()`, and then seals every day up to the last one
+  that holds a pending entry, empty days included.
+- Each error's `message` is its `code`. A refused upgrade is answered with its status and a JSON
+  body, which a WebSocket client cannot read.
+- It chooses the colours of a pairing with one random byte.
+- It sends `presence` after every `ping`, and when either socket opens or closes.
+- It has test hooks no Relay has: `seal()`, `closeByTime()`, `forgetTickets()`, `dropSockets()`,
+  `refuseNext()` and `sendRaw()`.
+
+Its order of checks follows "Order of checks (v3)" for the requests it serves, except the rate limit
+(step 5), which it does not have. `test/fake-relay.test.js` checks the byte limit and the order of the
+id, body and bearer checks.
+
+The proof that the client works against the Relay is a run against the Relay itself (below).
+
 ## The protocol copy
 
 `protocol/` is chessfax/protocol at the tag and commit in `PROTOCOL_VERSION`, without that
