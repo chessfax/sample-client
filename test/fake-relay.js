@@ -139,10 +139,16 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     const latestSeq = latest?.seq ?? 0, latestPly = latest?.ply ?? 0;
     const { v, gameId, seq, ply, kind, uci, hash, end, result } = body;
     const same = game.entries[seq - 1];
-    if (same && same.side === side && same.kind === kind && same.uci === uci && same.hash === hash && same.ply === ply) {
+    if (same && same.side === side && same.kind === kind && same.uci === uci && same.hash === hash && same.ply === ply && same.result === result) {
       return { status: 200, body: { entry: same } };
     }
-    if (game.ended && kind !== "timeResult") refuse(409, "game_closed");
+    if (kind === "timeResult") {
+      if (!game.ended && !game.startedAt) refuse(409, "game_not_started");
+      if (!game.ended) refuse(409, "game_not_over");
+      if (game.ended.reason !== "time" || game.ended.result !== undefined) refuse(409, "game_closed");
+      const winner = game.ended.side === "white" ? "0-1" : "1-0";
+      if (![winner, "1/2-1/2"].includes(result)) refuse(400, "bad_request");
+    } else if (game.ended) refuse(409, "game_closed");
     if (seq !== latestSeq + 1) refuse(409, "seq_conflict", { latestSeq });
     const toMove = latestPly % 2 === 0 ? "white" : "black";
     const other = side === "white" ? "black" : "white";
@@ -156,14 +162,18 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       if (game.openDrawBy === side) refuse(409, "draw_already_offered");
     }
     if ((kind === "drawAccept" || kind === "drawDecline") && game.openDrawBy !== other) refuse(409, "no_draw_offer");
-    if (!["move", "resign", "drawOffer", "drawAccept", "drawDecline"].includes(kind)) refuse(400, "bad_request");
-    const entry = { v, gameId: game.gameId, seq, ply, side, kind, ...(uci ? { uci } : {}), ...(end ? { end, result } : {}), hash, serverTime: now() };
+    if (!["move", "resign", "drawOffer", "drawAccept", "drawDecline", "timeResult"].includes(kind)) refuse(400, "bad_request");
+    const entry = {
+      v, gameId: game.gameId, seq, ply, side, kind, ...(uci ? { uci } : {}), ...(end || kind === "timeResult" ? { result } : {}),
+      ...(end ? { end } : {}), hash, serverTime: now(),
+    };
     game.entries.push(entry);
     if (kind === "move" || kind === "drawDecline") game.openDrawBy = null;
     if (kind === "drawOffer") game.openDrawBy = side;
     if (kind === "move" && end) close(game, { reason: "final-move", result });
     if (kind === "resign") close(game, { reason: "resignation", side });
     if (kind === "drawAccept") close(game, { reason: "agreement" });
+    if (kind === "timeResult") game.ended = { ...game.ended, result };
     for (const s of ["white", "black"]) sockets.get(`${game.gameId}/${s}`)?.send({ type: "entry", entry });
     return { status: 201, body: { entry } };
   }
@@ -407,6 +417,13 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     /** Closes every live socket, as the Relay does when a Game is deleted or an instance restarts. */
     dropSockets(code = 1001) {
       for (const conn of sockets.values()) conn.close(code);
+    },
+    /** Closes a Game by time, as the Relay does when the side to move's Deadline passes. Adds no entry. */
+    closeByTime(gameId) {
+      const game = games.get(gameId);
+      const plies = game.entries.findLast((e) => e.kind === "move")?.ply ?? 0;
+      game.ended = { reason: "time", side: plies % 2 === 0 ? "white" : "black" };
+      game.openDrawBy = null;
     },
     /** Makes every live ticket fail to open, as a replaced ticket key does. */
     forgetTickets: () => liveTickets.clear(),

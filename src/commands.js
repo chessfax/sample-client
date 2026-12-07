@@ -170,24 +170,54 @@ export async function cancelFind(ctx) {
   return null;
 }
 
-/** Reads Games through `POST /v3/sync`, five at a time, and appends a `timeResult` where one is due. */
+/** Reads Games through `POST /v3/sync`, five at a time. Only reads: it never appends. */
 async function readGames(ctx, games) {
   const states = new Map();
   for (let i = 0; i < games.length; i += SYNC_BATCH) {
     const batch = games.slice(i, i + SYNC_BATCH);
     const byRelay = Map.groupBy(batch, (g) => g.relay);
     for (const [base, group] of byRelay) {
-      const { results } = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
-      results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
+      const answer = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
+      checkSyncAnswer(answer, group);
+      answer.results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
     }
-  }
-  for (const [game, state] of states) {
-    if (state.error || state.outOfSync || state.unsupported || !needsTimeResult(state)) continue;
-    await appendEntry(ctx, game, timeResultEntry(state));
-    states.set(game, (await readGames(ctx, [game])).get(game));
   }
   return states;
 }
+
+/** A sync answer holds one result per Game asked for, in the same order, each for that Game. */
+function checkSyncAnswer(answer, group) {
+  const results = answer?.results;
+  const fits = Array.isArray(results) && results.length === group.length && results.every((r, j) =>
+    r !== null && typeof r === "object" && r.gameId === group[j].gameId &&
+    (r.ok === true ? r.game?.gameId === group[j].gameId && Array.isArray(r.game.entries) : r.ok === false && typeof r.error?.code === "string"));
+  if (!fits) throw new Error("the relay's sync answer does not match the Games asked for");
+}
+
+const TIME_RESULT_TRIES = 2;
+
+/**
+ * Appends the `timeResult` of each Game the Relay closed by time that has none yet, then reads it
+ * again. When the other Seat appended first (`game_closed`, `seq_conflict`), the read shows its
+ * entry. Tries at most twice per Game.
+ */
+async function appendTimeResults(ctx, states) {
+  for (const [game, first] of states) {
+    let state = first;
+    for (let i = 0; i < TIME_RESULT_TRIES && isDue(state); i++) {
+      try {
+        await appendEntry(ctx, game, timeResultEntry(state));
+      } catch (error) {
+        if (error.code !== "game_closed" && error.code !== "seq_conflict") throw error;
+      }
+      state = (await readGames(ctx, [game])).get(game);
+    }
+    states.set(game, state);
+  }
+  return states;
+}
+
+const isDue = (state) => !state.error && !state.outOfSync && !state.unsupported && needsTimeResult(state);
 
 function readSafely(game) {
   try {
@@ -199,8 +229,11 @@ function readSafely(game) {
   }
 }
 
-async function readOne(ctx, game) {
-  const state = (await readGames(ctx, [game])).get(game);
+/** Reads one Game; with [settle], first appends its `timeResult` when one is due. */
+async function readOne(ctx, game, { settle = false } = {}) {
+  let states = await readGames(ctx, [game]);
+  if (settle) states = await appendTimeResults(ctx, states);
+  const state = states.get(game);
   if (state.error) throw new Error(`Game ${game.name}: ${state.error.code}`);
   if (state.outOfSync) throw new Error(`Game ${game.name} is out of sync: ${state.outOfSync}`);
   if (state.unsupported) throw new Error(`Game ${game.name}: ${state.unsupported}. Update the client.`);
@@ -226,14 +259,14 @@ export async function games(ctx) {
   const seats = loadSeats(ctx.seatsPath);
   if (seats.ticket) ctx.out(`Find an opponent: waiting (days ${seats.ticket.timeControl.days})`);
   if (seats.games.length === 0) ctx.out("No Games. Start one with: chessfax new");
-  const states = await readGames(ctx, seats.games);
+  const states = await appendTimeResults(ctx, await readGames(ctx, seats.games));
   for (const game of seats.games) ctx.out(`${game.name}  ${game.side.padEnd(5)}  ${summary(states.get(game))}`);
   return states;
 }
 
 export async function show(ctx, { name }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
-  const state = await readOne(ctx, game);
+  const state = await readOne(ctx, game, { settle: true });
   printGame(ctx, game, state);
   return state;
 }
@@ -257,7 +290,7 @@ const ACTIONS = {
 /** Appends one entry: a Move (SAN or UCI), a draw offer or answer, or a resignation. */
 export async function act(ctx, { name, action, text }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
-  const state = await readOne(ctx, game);
+  const state = await readOne(ctx, game, { settle: true });
   const entry = ACTIONS[action](state, text);
   try {
     await appendEntry(ctx, game, entry);
@@ -279,7 +312,7 @@ export async function play(ctx, { name, input = null, signal }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
   let lastSeq = -1;
   const readAndPrint = async () => {
-    const state = await readOne(ctx, game);
+    const state = await readOne(ctx, game, { settle: true });
     if (state.latestSeq !== lastSeq) printGame(ctx, game, state);
     lastSeq = state.latestSeq;
     return state;
