@@ -275,18 +275,18 @@ export function digest(pos) {
 }
 
 /**
- * Replays [uci] Moves from the start. Returns each Position with each Move's SAN, and how the last
- * Position ends the Game: null, or { reason, result } where reason is "checkmate", "stalemate",
- * "repetition", "fifty-move" or "dead-position". Throws on the first Move that is not legal.
+ * Replays [uci] Moves from [startFen] (the start Position by default). Returns each Position with each
+ * Move's SAN, the Result of every Position (`ends[i]` for `positions[i]`, as the Result rules give it
+ * with the repetitions so far) and `end`, the last one's. Throws on the first Move that is not legal.
  */
-export function replay(uci) {
-  let pos = startPosition();
+export function replay(uci, startFen = START_FEN) {
+  let pos = parseFen(startFen);
   const positions = [pos];
   const sans = [];
   const seen = new Map();
   const key = (p) => canonicalFen(p).split(" ").slice(0, 4).join(" ");
   seen.set(key(pos), 1);
-  let repeated = false;
+  const ends = [endOf(pos, false)];
   for (const [i, text] of uci.entries()) {
     const legal = legalMoves(pos);
     const move = legal.find((m) => uciOf(m) === text);
@@ -296,26 +296,43 @@ export function replay(uci) {
     positions.push(pos);
     const k = key(pos);
     seen.set(k, (seen.get(k) ?? 0) + 1);
-    repeated = seen.get(k) >= 3;
+    ends.push(endOf(pos, seen.get(k) >= 3));
   }
-  return { positions, sans, end: endOf(pos, repeated) };
+  return { positions, sans, ends, end: ends.at(-1) };
 }
 
-function endOf(pos, repeated) {
+const RESULT_OF = { w: "1-0", b: "0-1" };
+
+/**
+ * The Result of [pos] (protocol vectors/README.md "The Result rules"), or null while the Game goes on:
+ * { result, reason } with reason "checkmate", "stalemate", "insufficientMaterial", "repetition" or
+ * "fiftyMoveRule". [repeated] says that the Position has now occurred three times.
+ */
+export function endOf(pos, repeated = false) {
   const mover = other(pos.turn);
   if (legalMoves(pos).length === 0) {
-    if (inCheck(pos)) return { reason: "checkmate", result: mover === "w" ? "1-0" : "0-1" };
-    return { reason: "stalemate", result: "1/2-1/2" };
+    if (inCheck(pos)) return { result: RESULT_OF[mover], reason: "checkmate" };
+    return { result: "1/2-1/2", reason: "stalemate" };
   }
-  if (deadPosition(pos.board)) return { reason: "dead-position", result: "1/2-1/2" };
-  if (repeated) return { reason: "repetition", result: "1/2-1/2" };
-  if (pos.halfmove >= 100) return { reason: "fifty-move", result: "1/2-1/2" };
+  if (deadPosition(pos.board)) return { result: "1/2-1/2", reason: "insufficientMaterial" };
+  if (repeated) return { result: "1/2-1/2", reason: "repetition" };
+  if (pos.halfmove >= 100) return { result: "1/2-1/2", reason: "fiftyMoveRule" };
   return null;
 }
 
 /** Whether [color] has only its king left, so it can never give mate (FIDE 6.9, the exact case). */
 export const onlyKing = (pos, color) =>
   pos.board.every((piece) => piece === null || colorOf(piece) !== color || typeOf(piece) === "K");
+
+/**
+ * The Result when [ranOut] ("w" or "b", by default the side to move) runs out of time: the other side
+ * wins, unless it has only its king left, which is a draw.
+ */
+export function timeResult(pos, ranOut = pos.turn) {
+  const winner = other(ranOut);
+  if (onlyKing(pos, winner)) return { result: "1/2-1/2", reason: "insufficientMaterial" };
+  return { result: RESULT_OF[winner], reason: "time" };
+}
 
 /** A text board, White at the bottom, for a terminal. */
 export function boardText(pos) {

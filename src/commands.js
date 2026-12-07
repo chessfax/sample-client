@@ -11,7 +11,7 @@ import { relayClient } from "./relay.js";
 import { loadSeats, updateSeats, addGame, findGame, newSeatSecret } from "./seats.js";
 import {
   readGame, moveEntry, drawOfferEntry, drawAcceptEntry, drawDeclineEntry, resignEntry,
-  timeResultEntry, needsTimeResult, OutOfSync,
+  timeResultEntry, needsTimeResult, OutOfSync, Unsupported,
 } from "./game.js";
 import { checkGameInLog } from "./log.js";
 import { follow } from "./live.js";
@@ -182,7 +182,7 @@ async function readGames(ctx, games) {
     }
   }
   for (const [game, state] of states) {
-    if (state.error || state.outOfSync || !needsTimeResult(state)) continue;
+    if (state.error || state.outOfSync || state.unsupported || !needsTimeResult(state)) continue;
     await appendEntry(ctx, game, timeResultEntry(state));
     states.set(game, (await readGames(ctx, [game])).get(game));
   }
@@ -194,6 +194,7 @@ function readSafely(game) {
     return readGame(game);
   } catch (error) {
     if (error instanceof OutOfSync) return { outOfSync: error.message, v: game.v };
+    if (error instanceof Unsupported) return { unsupported: error.message, v: game.v };
     throw error;
   }
 }
@@ -202,6 +203,7 @@ async function readOne(ctx, game) {
   const state = (await readGames(ctx, [game])).get(game);
   if (state.error) throw new Error(`Game ${game.name}: ${state.error.code}`);
   if (state.outOfSync) throw new Error(`Game ${game.name} is out of sync: ${state.outOfSync}`);
+  if (state.unsupported) throw new Error(`Game ${game.name}: ${state.unsupported}. Update the client.`);
   return state;
 }
 
@@ -212,6 +214,7 @@ function appendEntry(ctx, game, entry) {
 export const summary = (state) => {
   if (state.error) return state.error.code;
   if (state.outOfSync) return `out of sync (${state.outOfSync})`;
+  if (state.unsupported) return `not playable by this client (${state.unsupported})`;
   if (state.status === "waiting") return "waiting for the other Seat";
   if (state.status === "closed") return `over: ${state.result ?? "result to come"} (${state.ended.reason})`;
   const draw = state.openDrawBy && state.openDrawBy !== state.side ? ", draw offered to you" : "";

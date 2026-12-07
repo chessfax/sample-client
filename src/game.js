@@ -2,13 +2,19 @@
 // the entries this Seat may append next. The Relay knows no chess, so every Move, digest, end flag and
 // Result it carries is checked here (protocol.md "The entry", "The end of a Game").
 
-import { replay, findMove, uciOf, play, digest, onlyKing } from "./rules.js";
+import { replay, findMove, uciOf, play, digest, timeResult } from "./rules.js";
 
+/** The Relay's log and this client's rules disagree: the Game is out of sync. */
 export class OutOfSync extends Error {}
+/** A Game this client cannot play: an unknown pin or Time Control. */
+export class Unsupported extends Error {}
 
 const SIDE = { w: "white", b: "black" };
+const COLOR = { white: "w", black: "b" };
 const otherSide = (side) => (side === "white" ? "black" : "white");
 const winFor = (side) => (side === "white" ? "1-0" : "0-1");
+const PINS = new Set(["1.0", "2.0", "3.0"]);
+const RESULTS = new Set(["1-0", "0-1", "1/2-1/2"]);
 
 /** How a closed log closed, for a pin 1 Game (no `ended`) as for a later one. */
 function endedOf(game, entries) {
@@ -23,9 +29,14 @@ function endedOf(game, entries) {
 
 /**
  * Replays the `game` object of a `/v3/sync` result read with `since: 0`, checking every entry.
- * Throws OutOfSync when the Relay's log and this client's rules disagree.
+ * Throws Unsupported for a pin or Time Control this client does not know, and OutOfSync when the
+ * Relay's log and this client's rules disagree. The Result is the one the rules give, never the
+ * Relay's word: a Result the Relay states is only compared with it.
  */
 export function readGame(game) {
+  if (!PINS.has(game.v)) throw new Unsupported(`the Game is pinned ${game.v}, which this client does not speak`);
+  const timeControl = game.timeControl ?? { kind: "correspondence", days: game.daysPerMove };
+  if (timeControl.kind !== "correspondence") throw new Unsupported(`the Game's Time Control is ${timeControl.kind}, which this client does not play`);
   const entries = game.entries;
   entries.forEach((e, i) => {
     if (e.seq !== i + 1) throw new OutOfSync(`entry ${i + 1} has seq ${e.seq}`);
@@ -39,26 +50,32 @@ export function readGame(game) {
   }
   let ply = 0;
   for (const e of entries) {
-    if (e.kind === "move") ply++;
+    if (e.kind === "move") {
+      if (replayed.ends[ply] !== null) throw new OutOfSync(`entry ${e.seq} is a Move after the Game ended`);
+      ply++;
+    }
     if (e.ply !== ply) throw new OutOfSync(`entry ${e.seq} has ply ${e.ply}, not ${ply}`);
     if (e.hash !== digest(replayed.positions[ply])) throw new OutOfSync(`entry ${e.seq}'s digest is not this client's`);
     if (e.kind === "move") {
-      const ends = ply === moveEntries.length && replayed.end !== null;
-      if (Boolean(e.end) !== ends) throw new OutOfSync(`entry ${e.seq}'s end flag disagrees with the rules`);
-      if (e.end && e.result !== undefined && e.result !== replayed.end.result) {
-        throw new OutOfSync(`entry ${e.seq}'s result ${e.result} is not ${replayed.end.result}`);
+      const end = replayed.ends[ply];
+      if (Boolean(e.end) !== (end !== null)) throw new OutOfSync(`entry ${e.seq}'s end flag disagrees with the rules`);
+      if (e.end && e.result === undefined && game.v !== "1.0") throw new OutOfSync(`entry ${e.seq} ends the Game with no result`);
+      if (e.end && e.result !== undefined && e.result !== end.result) {
+        throw new OutOfSync(`entry ${e.seq}'s result ${e.result} is not ${end.result}`);
       }
     }
   }
   const position = replayed.positions.at(-1);
-  const ended = endedOf(game, entries);
   const toMove = SIDE[position.turn];
+  if (replayed.end !== null && game.status !== "closed") throw new OutOfSync("the rules end the Game, but the Relay has it open");
+  const ended = endedOf(game, entries);
+  const result = resultOf(ended, replayed.end, position, toMove, entries);
   return {
     v: game.v,
     gameId: game.gameId,
     status: game.status,
     side: game.side,
-    timeControl: game.timeControl ?? { kind: "correspondence", days: game.daysPerMove },
+    timeControl,
     latestSeq: game.latestSeq,
     latestPly: game.latestPly,
     openDrawBy: game.openDrawBy,
@@ -71,23 +88,44 @@ export function readGame(game) {
     toMove,
     myTurn: game.status === "active" && toMove === game.side,
     ended,
-    result: resultOf(ended, position),
+    result,
   };
 }
 
-function resultOf(ended, position) {
+/** The Result of a closed Game as this client's rules give it, checked against what the Relay says. */
+function resultOf(ended, end, position, toMove, entries) {
   if (ended === null) return null;
-  if (ended.result) return ended.result;
-  if (ended.reason === "resignation") return winFor(otherSide(ended.side));
-  if (ended.reason === "agreement") return "1/2-1/2";
-  return null;
+  const stated = (expected) => {
+    if (ended.result !== undefined && ended.result !== expected) {
+      throw new OutOfSync(`the Relay says the Result is ${ended.result}, the rules say ${expected}`);
+    }
+    return expected;
+  };
+  switch (ended.reason) {
+    case "final-move":
+      if (end === null) throw new OutOfSync("the Relay says a final Move closed the Game, but the rules do not end it");
+      return stated(end.result);
+    case "resignation":
+      return stated(winFor(otherSide(ended.side)));
+    case "agreement":
+      return stated("1/2-1/2");
+    case "time": {
+      if (ended.side !== toMove) throw new OutOfSync(`the Relay says ${ended.side} ran out of time, but ${toMove} is to move`);
+      const own = timeResult(position, COLOR[ended.side]).result;
+      for (const e of entries.filter((e) => e.kind === "timeResult")) {
+        if (e.result !== own) throw new OutOfSync(`entry ${e.seq}'s timeResult ${e.result} is not ${own}`);
+      }
+      if (ended.result !== undefined && !RESULTS.has(ended.result)) throw new OutOfSync(`the Relay's Result ${ended.result} is not a Result`);
+      return ended.result === undefined ? null : stated(own);
+    }
+    default:
+      throw new OutOfSync(`the Relay closed the Game for a reason this client does not know: ${ended.reason}`);
+  }
 }
 
 /** The Result of a Game lost on time, as the rules give it (protocol.md "Losing on time"). */
 export function timeResultOf(state) {
-  const ranOut = state.ended.side;
-  const winner = otherSide(ranOut);
-  return onlyKing(state.position, winner === "white" ? "w" : "b") ? "1/2-1/2" : winFor(winner);
+  return timeResult(state.position, COLOR[state.ended.side]).result;
 }
 
 const base = (state, kind) => ({ v: state.v, seq: state.latestSeq + 1, ply: state.latestPly, kind, hash: digest(state.position) });
