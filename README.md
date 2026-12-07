@@ -7,7 +7,8 @@ request in `protocol/vectors/requests-v3.json` and play whole Games through a re
 
 It needs Node 22 or later and has no dependencies. Node 20's built-in `WebSocket` fails to open a
 socket that offers two subprotocols, which the live socket needs (`protocol/migration-v3.md`, "The
-sample client").
+sample client"). `bin/chessfax.js` checks the version before it loads anything else, and on an older
+Node it prints one line that says so.
 
 ## Play a Game
 
@@ -52,12 +53,22 @@ that a Seat is yours, and the Relay cannot recover it. The file is
 `$XDG_STATE_HOME/chessfax/seats.json` (by default `~/.local/state/chessfax/seats.json`), or the path in
 `CHESSFAX_SEATS` or `--seats`.
 
-- The client writes the file with mode `600` in a folder with mode `700`, as a new file renamed over
-  the old one.
-- The client refuses to read the file when other users can read it.
-- No command prints a seat secret. The tests check every line the clients print.
+- Every change to the file is made under a lock (`seats.json.lock`, created with `wx`) on a fresh read
+  of the file. Two commands at once never lose each other's Seats. A lock left by a process that has
+  gone is taken over.
+- The client writes the file as a new file created with `wx` and mode `600`, flushes it to disk,
+  renames it over the old one and flushes the folder. A crash leaves the old file or the new one,
+  never half of one. Temporary files that a crashed run left are removed at the next write.
+- The client refuses a file or a folder that other users can read, or that another user owns. It
+  creates the folder with mode `700`.
+- A damaged file is reported as "`<path>` is not valid JSON". The client never prints its contents.
+- No command prints a seat secret: not on stdout, not on stderr, not in an error message. The tests
+  check every line that the clients print, in process and through `bin/chessfax.js`.
 - When the client chooses a seat secret (`redeem`, `find`), it writes the secret to the file before
   it sends the request. A retry after a lost answer then takes the same Seat.
+- When the Relay chooses it (`new`), the client takes the lock, reads the file and proves it can
+  write it before it sends the request, and prints the Invite Code only after the secret is saved.
+  So no command creates a Seat whose secret the client then fails to keep.
 
 ## Write your own client from this one
 
@@ -66,15 +77,16 @@ Each file holds one concern. Read them in this order.
 | File | What it holds |
 |---|---|
 | `src/requests.js` | The 20 requests of v3: a fixed method and path each. The ids go in the JSON body. |
-| `src/transport.js` | Sends one request over HTTPS and turns an `error` answer into a `RelayError` with its `code`. Refuses any path that is not in the table. |
+| `src/transport.js` | Sends one request over HTTPS and turns an `error` answer, or any answer that is not 2xx, into a `RelayError` with its `code`. Refuses any path that is not in the table, refuses redirects, and times out after 30 seconds. |
 | `src/relay.js` | One function per request, with the body each takes. |
 | `src/rules.js` | The rules of chess: legal Moves, SAN and UCI, the end of a Game, the canonical FEN and the digest. |
 | `src/game.js` | Replays a Game's entries, checks every Move, digest, end flag and Result, and builds the next entry: a Move, a draw offer or answer, a resignation, a `timeResult`. |
 | `src/live.js` | The live socket: the ticket, the subprotocol list, the ping, and what to do when the socket closes or fails. |
 | `src/log.js` | The Log Entry of a finished Game, its Entry Hash, the inclusion proof and the chain of Fingerprints. |
-| `src/seats.js` | The Seats file. |
+| `src/seats.js` | The Seats file: the lock, the read and the write. |
 | `src/commands.js` | What each command does with the files above. |
-| `bin/chessfax.js` | The command line. |
+| `src/cli.js` | The command line: its arguments, its help, and one plain line for every error. |
+| `bin/chessfax.js` | Checks the Node version, then runs `src/cli.js`. |
 
 These rules are the ones a new client most often gets wrong:
 
@@ -87,34 +99,43 @@ These rules are the ones a new client most often gets wrong:
 - **An append carries the Game's pin in `v`.** Every other body carries `"3.0"`. The pin is the `v`
   the Relay returns when it hands you the Game. Keep it with the Game.
 - **The Relay knows no chess.** Check every entry yourself: the Move is legal, `hash` is your own
-  digest of the Position, `end` is set exactly on the Move that ends the Game, and `result` is the
-  Result your rules find. If one disagrees, stop: the Game is out of sync.
+  digest of the Position, `end` is set exactly on the Move that ends the Game and on no Move after
+  it, and `result` is the Result your rules find. Take the Result of a closed Game from your own
+  replay, and compare any Result the Relay states with it, a `timeResult` included. If one
+  disagrees, stop: the Game is out of sync. Refuse a pin or a Time Control kind you do not know.
+- **A read never writes.** Read with `POST /v3/sync`. Append a `timeResult` as its own step, and when
+  the other Seat appended first (`game_closed`, `seq_conflict`), read the Game again.
 - **Read a Game with `POST /v3/sync`,** a batch of one to five Games. There is no other read.
 - **The live socket carries a ticket, never an id.** Ask for a ticket with `POST /v3/live/ticket`,
   then open `GET /v3/live` offering the two subprotocols `chessfax.v3` and `ticket.<ticket>`. The
-  socket only tells you that something changed. Read the Game again with `/v3/sync` after each pushed
-  entry. Polling `/v3/sync` misses nothing but presence.
+  socket only tells you that something changed. Read the Game again with `/v3/sync` when the socket
+  opens and after each pushed entry. Polling `/v3/sync` misses nothing but presence. On Node 22, a
+  refused upgrade fires `error` and never `close`, so treat an error before the open as a failed
+  open.
 - **Check a Game in the Public Log with `POST /v3/log/entry`,** never with a whole-day read. Build the
   Log Entry from your own record of the Game, so the check also proves that the published Moves are
   the ones you played.
 
 ## Rules of chess: written here, not copied
 
-The task for this client was to vendor `public/chess.js` from
-[chessfax/relay](https://github.com/chessfax/relay) at a pinned commit, or to write the part the
-client needs. `src/rules.js` is written for this repository, under the MIT licence.
+`src/rules.js` is written for this repository, under the MIT licence. It does not copy
+`public/chess.js` from [chessfax/relay](https://github.com/chessfax/relay), which is under
+AGPL-3.0-or-later and includes no code from any other chess library. There are two reasons. A second
+rules core, written apart from the Relay's, lets the protocol's vectors catch a mistake in either
+one. And whether `chess.js` is also offered under the MIT licence is a choice for its copyright
+holder, not for this client.
 
-`public/chess.js` is part of the Relay, which is licensed AGPL-3.0-or-later. A program that includes
-AGPL code and is given to others must be given under the AGPL as a whole. This repository is meant
-to be copied into other clients under the MIT licence, so a vendored AGPL file would put that
-condition on every copy. Keeping the file under its own licence with a notice is allowed, but it
-would not remove the condition. The client needs about 250 lines of rules, so writing them was the
-smaller cost.
+The tests check `src/rules.js` against `protocol/vectors/digest.json`, against published perft
+counts for five Positions, and against the protocol's rules conformance vectors (perft, legal Moves
+with their SAN, Results and whole Games). Tag `v3.0.0-rc.1` does not hold the conformance vectors.
+Until a tag that holds them is copied into `protocol/`, run them from a checkout of
+chessfax/protocol that has them:
 
-`src/rules.js` does not copy `chess.js`. Its tests check it against `protocol/vectors/digest.json`
-and against published perft counts for five Positions that cover castling, en passant, promotion and
-pins. The rules conformance vectors that the protocol is adding (perft, SAN, Results and whole Games)
-are not in tag `v3.0.0-rc.1`. When a tag holds them, this client runs them too.
+```sh
+CHESSFAX_RULES_VECTORS=<chessfax/protocol checkout>/vectors npm test
+```
+
+Without that variable, `test/conformance.test.js` is skipped.
 
 ## Tests
 
@@ -123,25 +144,58 @@ npm test
 ```
 
 - `test/vectors.test.js` sends each request of `requests-v3.json` and compares the method, the path,
-  the bearer and the body with the example. It reads each example answer back, and each error answer
-  of the cases with the fields beside its `code`.
+  the bearer and the body with the example. It reads each example answer, and each error answer of
+  the cases with the fields beside its `code`. Each answer comes from a stub that returns the
+  vector's own answer, so these tests check how the client builds a request and parses an answer.
+  They do not check that a Relay answers that way.
 - `test/game.test.js` plays whole Games between two clients: by Invite Code to checkmate, by Find an
   opponent to a draw by agreement, through the live socket to a resignation, and by polling when the
   socket cannot open. It then checks every URL the relay received and every URL the clients asked
-  for. Each must be one of the fixed v3 paths, with no query string and no run of digits or hex.
-- `test/rules.test.js` and `test/log.test.js` check the rules and the Public Log against the vectors.
+  for, the URL an answer ended at included. Each must be one of the fixed v3 paths, with no query
+  string and no run of digits or hex.
+- `test/live.test.js` checks each rule of "What a client does when the socket closes or fails" on a
+  socket that really opens: `bad_live_ticket`, close code `4001`, any other close, a Move made before
+  the open, a message that is not JSON, `version_mismatch`, `unsupported_version`, and a per-Game
+  error inside a sync `200`.
+- `test/seats.test.js` checks two commands at once in one process, six processes at once, a stale
+  lock, the write, the folder and owner checks, a damaged file, and `new` and `redeem` against the
+  Seats file.
+- `test/time-result.test.js` checks that a read never appends, and that two Seats that read a Game
+  closed by time at once both settle its `timeResult`.
+- `test/transport.test.js` checks a redirect, an answer that is not 2xx or not JSON, a timeout,
+  `Retry-After` and a relay that cannot be reached, against a real HTTP server.
+- `test/cli.test.js` runs `bin/chessfax.js`: its help, an unknown flag, an unknown command, a missing
+  argument, a relay that cannot be reached, Node 20, and a whole Game with its error paths, with no
+  seat secret on stdout or stderr.
+- `test/rules.test.js`, `test/conformance.test.js` and `test/log.test.js` check the rules and the
+  Public Log against the vectors.
 - `test/game-state.test.js` checks that a wrong digest, ply, seq, Move, end flag or Result stops the
   Game as out of sync, and the Result a Game lost on time gets.
+- `test/fake-relay.test.js` checks the fake relay's byte limit and order of checks.
 
-By default `test/game.test.js` runs against `test/fake-relay.js`, a small stand-in for the Relay
-written for these tests. It is not the Relay and checks far less. To run the same Games against a
-real relay, for example the Relay under `wrangler dev`, name it:
+These things are not tested: that the write survives a crash (the `fsync` calls are not observed),
+two processes that take over the same stale lock at the same moment, the Relay's time rules (the
+fake relay has none, below), and any request the client does not send (join, Contact Invites,
+find).
+
+By default every test runs against `test/fake-relay.js`, a small stand-in for the Relay written for
+these tests. To run `test/game.test.js` against a real relay, for example the Relay under
+`wrangler dev`, name it:
 
 ```sh
 CHESSFAX_TEST_RELAY=http://localhost:8787 npm test
 ```
 
-Against a real relay the test cannot seal a Log Day, so it skips the Public Log steps.
+Against a real relay that test cannot seal a Log Day, so it skips the Public Log steps. The other
+test files use the fake relay's test hooks and always run against it.
+
+Step 3 of `protocol/migration-v3.md` includes a raw `GET /v3/log?` (a bare `?`) that must get
+`400 bad_request`. This client refuses to send any path with a `?`, so send that request with a
+client that keeps the `?` on the wire:
+
+```sh
+curl -si 'http://localhost:8787/v3/log?'
+```
 
 ## What the fake relay does not check
 
@@ -211,4 +265,8 @@ with the new tag's files and update `PROTOCOL_VERSION`.
 
 ## Licence
 
-MIT (`LICENSE`). `protocol/` is MIT too, except the word list, which is CC BY 4.0. See `NOTICE`.
+MIT (`LICENSE`). `protocol/` is MIT too, except `protocol/eff_short_wordlist_1.txt`, the EFF's short
+word list 1. The EFF's copyright page (<https://www.eff.org/copyright>) puts all original material on
+its website under CC BY 4.0 unless otherwise noted, and the word list's page
+(<https://www.eff.org/dice>) notes no other licence. This client does not use the word list. It is
+in `protocol/` because `protocol/` is an exact copy of the tag. See `NOTICE`.
