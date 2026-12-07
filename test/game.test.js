@@ -19,10 +19,12 @@ let relay;
 const recorded = [];
 const printed = [];
 
-/** A fetch that records each URL it is asked for, on top of the relay's own record. */
+/** A fetch that records each URL it is asked for and the URL it ended at, on top of the relay's own record. */
 const recordingFetch = async (url, init) => {
   recorded.push({ method: init.method, url });
-  return fetch(url, init);
+  const res = await fetch(url, init);
+  if (res.url !== url) recorded.push({ method: init.method, url: res.url, final: true });
+  return res;
 };
 class RecordingWebSocket extends WebSocket {
   constructor(url, protocols) {

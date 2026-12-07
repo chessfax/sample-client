@@ -4,8 +4,8 @@
 import { request } from "./requests.js";
 import { send } from "./transport.js";
 
-export function relayClient(base, fetchImpl = fetch) {
-  const call = async (name, options) => (await send(base, request(name, options), fetchImpl)).body;
+export function relayClient(base, fetchImpl = fetch, timeoutMs = undefined) {
+  const call = async (name, options) => (await send(base, request(name, options), fetchImpl, timeoutMs)).body;
   return {
     base,
     health: () => call("health"),
