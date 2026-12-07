@@ -1,0 +1,46 @@
+// One function per v3 request. Each builds the request from src/requests.js, sends it, and returns
+// the answer's body. Ids and secrets go in the body or the bearer, never in the path.
+
+import { request } from "./requests.js";
+import { send } from "./transport.js";
+
+export function relayClient(base, fetchImpl = fetch) {
+  const call = async (name, options) => (await send(base, request(name, options), fetchImpl)).body;
+  return {
+    base,
+    health: () => call("health"),
+
+    /** A new Game with an Invite Code (`invite: "code"`) or a join token (`"token"`). No `gameV`: the Game gets the default pin. */
+    createGame: ({ side, timeControl, invite = "code", gameV }) =>
+      call("games_create", { body: { ...(gameV ? { gameV } : {}), side, timeControl, invite } }),
+    redeemInvite: ({ inviteCode, seatSecret }) => call("invite_redeem", { body: { inviteCode, seatSecret } }),
+    joinGame: ({ gameId, joinToken, seatSecret }) => call("game_join", { body: { gameId, joinToken, seatSecret } }),
+    cancelInvite: ({ gameId, seatSecret }) => call("invite_cancel", { body: { gameId }, bearer: seatSecret }),
+
+    /** Reads 1 to 5 Games, each with its own seat secret: `games` is a list of { gameId, seatSecret, since }. */
+    sync: (games) => call("sync", { body: { games } }),
+    /** Appends one entry. [entry] carries `v`, the Game's pin. */
+    append: ({ gameId, seatSecret, entry }) => {
+      const { v, ...rest } = entry;
+      return call("events_append", { body: { v, gameId, ...rest }, bearer: seatSecret });
+    },
+    liveTicket: ({ gameId, seatSecret }) => call("live_ticket", { body: { gameId }, bearer: seatSecret }),
+
+    openTicket: ({ timeControl, seatSecret }) => call("match_open", { body: { timeControl, seatSecret } }),
+    readTicket: ({ seatSecret }) => call("match_read", { bearer: seatSecret }),
+    cancelTicket: ({ seatSecret }) => call("match_cancel", { body: {}, bearer: seatSecret }),
+
+    openContactInvite: ({ contactInviteId, side, timeControl, seatSecret }) =>
+      call("contact_invite_open", { body: { contactInviteId, side, timeControl, seatSecret } }),
+    readContactInvite: ({ contactInviteId }) => call("contact_invite_read", { body: { contactInviteId } }),
+    redeemContactInvite: ({ contactInviteId, seatSecret }) =>
+      call("contact_invite_redeem", { body: { contactInviteId, seatSecret } }),
+    cancelContactInvite: ({ contactInviteId, seatSecret }) =>
+      call("contact_invite_cancel", { body: { contactInviteId }, bearer: seatSecret }),
+
+    logIndex: () => call("log_index"),
+    logDay: ({ day }) => call("log_day", { body: { day } }),
+    logEntry: ({ day, h }) => call("log_entry", { body: { day, h } }),
+    find: (keys) => call("find", { body: keys }),
+  };
+}

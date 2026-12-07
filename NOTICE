@@ -1,0 +1,12 @@
+ChessFax sample client
+Copyright (c) 2026 Nicolas Yarosz
+
+Everything in this repository is under the MIT licence (LICENSE), except as noted below.
+
+protocol/ is a copy of https://github.com/chessfax/protocol at the tag in PROTOCOL_VERSION, under
+the MIT licence (protocol/LICENSE, protocol/NOTICE), except protocol/eff_short_wordlist_1.txt, the
+EFF short word list 1 by the Electronic Frontier Foundation, under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/). It is unchanged.
+
+Rules of chess: src/rules.js was written for this repository. It includes no code from
+chessfax/relay's public/chess.js (AGPL-3.0-or-later) or from any other chess library.

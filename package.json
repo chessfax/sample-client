@@ -1,0 +1,14 @@
+{
+  "name": "chessfax-sample-client",
+  "version": "0.1.0",
+  "description": "A small command-line client for ChessFax, protocol 3.0",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "bin": { "chessfax": "bin/chessfax.js" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test --test-timeout=30000 test/*.test.js",
+    "protocol-check": "scripts/protocol-check.sh"
+  }
+}

@@ -1,0 +1,290 @@
+// What each command of bin/chessfax.js does. A command takes a context (where the Seats file is,
+// which Relay, how to print) so that tests can run two clients side by side.
+//
+// A seat secret this client chooses (redeem, Find an opponent) is written to the Seats file before
+// the request is sent, so a retry after a lost answer takes the same Seat (protocol.md [W9]).
+
+import { relayClient } from "./relay.js";
+import { loadSeats, saveSeats, addGame, findGame, newSeatSecret } from "./seats.js";
+import {
+  readGame, moveEntry, drawOfferEntry, drawAcceptEntry, drawDeclineEntry, resignEntry,
+  timeResultEntry, needsTimeResult, OutOfSync,
+} from "./game.js";
+import { checkGameInLog } from "./log.js";
+import { follow } from "./live.js";
+import { boardText } from "./rules.js";
+
+const SYNC_BATCH = 5;
+const MATCH_POLL_MS = 5_000;
+
+export function context({ seatsPath, relay, out = console.log, fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket }) {
+  return { seatsPath, defaultRelay: relay, out, relayFor: (base) => relayClient(base, fetchImpl), WebSocketImpl };
+}
+
+const timeControlOf = (days) => {
+  if (![1, 3, 7].includes(days)) throw new Error("--days is 1, 3 or 7");
+  return { kind: "correspondence", days };
+};
+const seatOf = (game) => ({ gameId: game.gameId, seatSecret: game.seatSecret });
+
+export async function health(ctx) {
+  const h = await ctx.relayFor(ctx.defaultRelay).health();
+  ctx.out(`${ctx.defaultRelay}: protocol ${h.protocol}, majors ${h.majors.join(", ")}, commit ${h.commit}`);
+  if (!h.majors.includes(3)) ctx.out("This Relay does not serve protocol 3 yet.");
+  return h;
+}
+
+/** Creates a Game with an Invite Code. The Relay makes this Seat's secret and returns it once. */
+export async function newGame(ctx, { side = "white", days = 3 }) {
+  const relay = ctx.relayFor(ctx.defaultRelay);
+  const created = await relay.createGame({ side, timeControl: timeControlOf(days) });
+  const seats = loadSeats(ctx.seatsPath);
+  const game = addGame(seats, {
+    relay: ctx.defaultRelay, gameId: created.gameId, seatSecret: created.seatSecret, side: created.side,
+    v: created.v, timeControl: created.timeControl,
+  });
+  saveSeats(ctx.seatsPath, seats);
+  ctx.out(`Game ${game.name}: you play ${created.side}. Give your opponent this Invite Code: ${created.inviteCode}`);
+  ctx.out(`It works once and expires in 48 hours.`);
+  return { game, inviteCode: created.inviteCode };
+}
+
+/** Takes the other Seat of a Game with an Invite Code. */
+export async function redeem(ctx, { code }) {
+  const seats = loadSeats(ctx.seatsPath);
+  const retry = seats.redeeming?.inviteCode === code && seats.redeeming.relay === ctx.defaultRelay;
+  const pending = retry ? seats.redeeming : { relay: ctx.defaultRelay, inviteCode: code, seatSecret: newSeatSecret() };
+  seats.redeeming = pending;
+  saveSeats(ctx.seatsPath, seats);
+  const taken = await ctx.relayFor(ctx.defaultRelay).redeemInvite({ inviteCode: code, seatSecret: pending.seatSecret });
+  delete seats.redeeming;
+  const game = addGame(seats, {
+    relay: ctx.defaultRelay, gameId: taken.gameId, seatSecret: pending.seatSecret, side: taken.side,
+    v: taken.v, timeControl: taken.timeControl,
+  });
+  saveSeats(ctx.seatsPath, seats);
+  ctx.out(`Game ${game.name}: you play ${taken.side}.`);
+  return game;
+}
+
+/** Cancels this Seat's unredeemed Invite Code. */
+export async function cancelInvite(ctx, { name }) {
+  const seats = loadSeats(ctx.seatsPath);
+  const game = findGame(seats, name);
+  try {
+    await ctx.relayFor(game.relay).cancelInvite(seatOf(game));
+  } catch (error) {
+    if (error.code === "invite_redeemed") {
+      ctx.out(`Too late: your opponent has taken the other Seat. Game ${name} goes on.`);
+      return;
+    }
+    if (error.code !== "game_not_found") throw error;
+  }
+  seats.games = seats.games.filter((g) => g !== game);
+  saveSeats(ctx.seatsPath, seats);
+  ctx.out(`Game ${name} cancelled.`);
+}
+
+/** Find an opponent: opens a Ticket and, unless [wait] is false, reads it until it is matched. */
+export async function find(ctx, { days = 3, wait = true }) {
+  const seats = loadSeats(ctx.seatsPath);
+  if (!seats.ticket) {
+    seats.ticket = { relay: ctx.defaultRelay, seatSecret: newSeatSecret(), timeControl: timeControlOf(days) };
+    saveSeats(ctx.seatsPath, seats);
+  }
+  const { ticket } = seats;
+  const relay = ctx.relayFor(ticket.relay);
+  let answer = await relay.openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
+  if (answer.status === "waiting") ctx.out("Waiting for an opponent on the same Time Control…");
+  while (answer.status === "waiting" && wait) {
+    await new Promise((resolve) => setTimeout(resolve, ctx.matchPollMs ?? MATCH_POLL_MS));
+    answer = await relay.readTicket({ seatSecret: ticket.seatSecret });
+  }
+  if (answer.status !== "matched") return null;
+  return takeMatch(ctx, seats, answer);
+}
+
+function takeMatch(ctx, seats, matched) {
+  const { ticket } = seats;
+  const game = addGame(seats, {
+    relay: ticket.relay, gameId: matched.gameId, seatSecret: ticket.seatSecret, side: matched.side,
+    v: matched.v, timeControl: matched.timeControl,
+  });
+  seats.ticket = null;
+  saveSeats(ctx.seatsPath, seats);
+  ctx.out(`Matched. Game ${game.name}: you play ${matched.side}.`);
+  return game;
+}
+
+/** Cancels the waiting Ticket, or takes the Game when the Matchmaker paired it first. */
+export async function cancelFind(ctx) {
+  const seats = loadSeats(ctx.seatsPath);
+  if (!seats.ticket) {
+    ctx.out("No Find an opponent in progress.");
+    return null;
+  }
+  try {
+    await ctx.relayFor(seats.ticket.relay).cancelTicket({ seatSecret: seats.ticket.seatSecret });
+  } catch (error) {
+    if (error.code === "ticket_matched") return takeMatch(ctx, seats, error.fields);
+    if (error.code !== "ticket_not_found") throw error;
+  }
+  seats.ticket = null;
+  saveSeats(ctx.seatsPath, seats);
+  ctx.out("Find an opponent cancelled.");
+  return null;
+}
+
+/** Reads Games through `POST /v3/sync`, five at a time, and appends a `timeResult` where one is due. */
+async function readGames(ctx, games) {
+  const states = new Map();
+  for (let i = 0; i < games.length; i += SYNC_BATCH) {
+    const batch = games.slice(i, i + SYNC_BATCH);
+    const byRelay = Map.groupBy(batch, (g) => g.relay);
+    for (const [base, group] of byRelay) {
+      const { results } = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
+      results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
+    }
+  }
+  for (const [game, state] of states) {
+    if (state.error || state.outOfSync || !needsTimeResult(state)) continue;
+    await appendEntry(ctx, game, timeResultEntry(state));
+    states.set(game, (await readGames(ctx, [game])).get(game));
+  }
+  return states;
+}
+
+function readSafely(game) {
+  try {
+    return readGame(game);
+  } catch (error) {
+    if (error instanceof OutOfSync) return { outOfSync: error.message, v: game.v };
+    throw error;
+  }
+}
+
+async function readOne(ctx, game) {
+  const state = (await readGames(ctx, [game])).get(game);
+  if (state.error) throw new Error(`Game ${game.name}: ${state.error.code}`);
+  if (state.outOfSync) throw new Error(`Game ${game.name} is out of sync: ${state.outOfSync}`);
+  return state;
+}
+
+function appendEntry(ctx, game, entry) {
+  return ctx.relayFor(game.relay).append({ ...seatOf(game), entry });
+}
+
+export const summary = (state) => {
+  if (state.error) return state.error.code;
+  if (state.outOfSync) return `out of sync (${state.outOfSync})`;
+  if (state.status === "waiting") return "waiting for the other Seat";
+  if (state.status === "closed") return `over: ${state.result ?? "result to come"} (${state.ended.reason})`;
+  const draw = state.openDrawBy && state.openDrawBy !== state.side ? ", draw offered to you" : "";
+  return `${state.myTurn ? "your move" : `${state.toMove} to move`}, ${state.moves.length} ${state.moves.length === 1 ? "Move" : "Moves"}${draw}`;
+};
+
+/** Lists the Seats in the file with each Game's state. Prints no secret and no id. */
+export async function games(ctx) {
+  const seats = loadSeats(ctx.seatsPath);
+  if (seats.ticket) ctx.out(`Find an opponent: waiting (days ${seats.ticket.timeControl.days})`);
+  if (seats.games.length === 0) ctx.out("No Games. Start one with: chessfax new");
+  const states = await readGames(ctx, seats.games);
+  for (const game of seats.games) ctx.out(`${game.name}  ${game.side.padEnd(5)}  ${summary(states.get(game))}`);
+  return states;
+}
+
+export async function show(ctx, { name }) {
+  const game = findGame(loadSeats(ctx.seatsPath), name);
+  const state = await readOne(ctx, game);
+  printGame(ctx, game, state);
+  return state;
+}
+
+function printGame(ctx, game, state) {
+  ctx.out(boardText(state.position));
+  const pairs = [];
+  for (let i = 0; i < state.sans.length; i += 2) pairs.push(`${i / 2 + 1}. ${state.sans.slice(i, i + 2).join(" ")}`);
+  if (pairs.length) ctx.out(pairs.join("  "));
+  ctx.out(`Game ${game.name}, you play ${game.side}: ${summary(state)}`);
+}
+
+const ACTIONS = {
+  move: moveEntry,
+  "offer-draw": drawOfferEntry,
+  "accept-draw": drawAcceptEntry,
+  "decline-draw": drawDeclineEntry,
+  resign: resignEntry,
+};
+
+/** Appends one entry: a Move (SAN or UCI), a draw offer or answer, or a resignation. */
+export async function act(ctx, { name, action, text }) {
+  const game = findGame(loadSeats(ctx.seatsPath), name);
+  const state = await readOne(ctx, game);
+  const entry = ACTIONS[action](state, text);
+  try {
+    await appendEntry(ctx, game, entry);
+  } catch (error) {
+    if (error.code === "seq_conflict") throw new Error("your opponent acted first; read the Game again with: chessfax show " + name);
+    if (error.code === "time_up") throw new Error(`time is up: ${error.fields.side} ran out`);
+    throw error;
+  }
+  const after = await readOne(ctx, game);
+  ctx.out(`Game ${name}: ${summary(after)}`);
+  return after;
+}
+
+/**
+ * Holds the live socket for one Game and prints each change; typed lines act on the Game (a Move,
+ * "draw", "accept", "decline", "resign"). Without a socket it polls.
+ */
+export async function play(ctx, { name, input = null, signal }) {
+  const game = findGame(loadSeats(ctx.seatsPath), name);
+  let lastSeq = -1;
+  const readAndPrint = async () => {
+    const state = await readOne(ctx, game);
+    if (state.latestSeq !== lastSeq) printGame(ctx, game, state);
+    lastSeq = state.latestSeq;
+    return state;
+  };
+  const words = { draw: "offer-draw", accept: "accept-draw", decline: "decline-draw", resign: "resign" };
+  input?.on("line", async (line) => {
+    const text = line.trim();
+    if (!text) return;
+    try {
+      await act({ ...ctx, out: () => {} }, { name, action: words[text] ?? "move", text });
+    } catch (error) {
+      ctx.out(error.message);
+    }
+  });
+  let presence = null;
+  return follow({
+    relay: ctx.relayFor(game.relay),
+    seat: seatOf(game),
+    readGame: readAndPrint,
+    isOver: (state) => state.status === "closed" && !needsTimeResult(state),
+    onPresence: (message) => {
+      if (message.live !== presence) ctx.out(message.live ? "Live: your opponent has this Game open." : "Your opponent is away.");
+      presence = message.live;
+    },
+    onNote: ctx.out,
+    signal,
+    WebSocketImpl: ctx.WebSocketImpl,
+    timing: ctx.liveTiming,
+  });
+}
+
+/** Checks a finished Game in the Public Log. */
+export async function checkLog(ctx, { name }) {
+  const game = findGame(loadSeats(ctx.seatsPath), name);
+  const state = await readOne(ctx, game);
+  const found = await checkGameInLog(ctx.relayFor(game.relay), state);
+  if (found === null) {
+    ctx.out(`Game ${name} is not in the Public Log yet. A day is published after it is sealed, at 00:05 UTC the next day.`);
+  } else if (found.redacted) {
+    ctx.out(`Game ${name} is in the Public Log of ${found.day}, redacted.`);
+  } else {
+    ctx.out(`Game ${name} is in the Public Log of ${found.day} as entry ${found.i + 1} of ${found.count}.`);
+    ctx.out(`Its Entry Hash ${found.h} and the proof lead to the day's Fingerprint ${found.fingerprint}.`);
+  }
+  return found;
+}
