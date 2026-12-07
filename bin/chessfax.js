@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import * as commands from "../src/commands.js";
 import { defaultSeatsPath } from "../src/seats.js";
-import { checkBase, RelayError } from "../src/transport.js";
+import { checkBase } from "../src/transport.js";
 
 const COMMONS = JSON.parse(readFileSync(new URL("../protocol/commons.json", import.meta.url), "utf8")).address;
 
@@ -90,12 +90,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  if (error instanceof RelayError && error.code === "version_mismatch") {
-    console.error("This Game is pinned to a protocol this client does not speak. Update the client.");
-  } else if (error instanceof RelayError && error.code === "unsupported_version") {
-    console.error(`The Relay does not serve this protocol (it serves majors ${error.fields.majors?.join(", ")}).`);
-  } else {
-    console.error(error.message);
-  }
+  console.error(error.message);
   process.exitCode = 1;
 });

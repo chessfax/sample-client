@@ -70,6 +70,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
   const pending = [];
   const sealed = [];
   const presenceAt = new Map();
+  const refusals = new Map();
 
   const seatHash = (secret) => sha256hex(secret);
   const sideOf = (game, secret) =>
@@ -325,6 +326,11 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       if (!known) refuse(404, "not_found");
       if (!handler) refuse(405, "method_not_allowed");
       if (req.url.includes("?")) refuse(400, "bad_request");
+      const injected = refusals.get(`${req.method} ${path}`);
+      if (injected) {
+        refusals.delete(`${req.method} ${path}`);
+        refuse(...injected);
+      }
       if (raw.length > 4096) refuse(413, "body_too_large");
       let body = null;
       if (req.method === "POST") {
@@ -418,6 +424,14 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     dropSockets(code = 1001) {
       for (const conn of sockets.values()) conn.close(code);
     },
+    /** Answers the next request to [route] ("POST /v3/events") with this error, for one request. */
+    refuseNext(route, status, code, fields = {}) {
+      refusals.set(route, [status, code, fields]);
+    },
+    /** Sends [text] as it is, as one text frame, on every live socket. */
+    sendRaw(text) {
+      for (const conn of sockets.values()) conn.sendText(text);
+    },
     /** Closes a Game by time, as the Relay does when the side to move's Deadline passes. Adds no entry. */
     closeByTime(gameId) {
       const game = games.get(gameId);
@@ -475,6 +489,7 @@ function wsConnection(socket, { onText, onClose }) {
   socket.on("error", finish);
   return {
     send: (message) => !closed && frame(1, Buffer.from(JSON.stringify(message))),
+    sendText: (text) => !closed && frame(1, Buffer.from(text)),
     close: (code) => {
       if (closed) return;
       const payload = Buffer.alloc(2);

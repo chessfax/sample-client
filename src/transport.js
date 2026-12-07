@@ -20,6 +20,8 @@ export class RelayError extends Error {
 
   static describe(status, error, retryAfter) {
     if (error.code === null) return `the relay answered ${status} with no error code`;
+    if (error.code === "version_mismatch") return `the relay says this Game is pinned ${error.gameV}, not the pin this client sent; update the client`;
+    if (error.code === "unsupported_version") return `the relay does not serve this protocol (it serves majors ${error.majors?.join(", ")})`;
     const wait = retryAfter === null ? "" : `; try again in ${retryAfter} s`;
     return `${status} ${error.code}${wait}`;
   }
