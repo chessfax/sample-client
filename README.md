@@ -129,15 +129,14 @@ holder, not for this client.
 
 The tests check `src/rules.js` against `protocol/vectors/digest.json`, against published perft
 counts for five Positions, and against the protocol's rules conformance vectors (perft, legal Moves
-with their SAN, Results and whole Games). Tag `v3.0.0-rc.1` does not hold the conformance vectors.
-Until a tag that holds them is copied into `protocol/`, run them from a checkout of
-chessfax/protocol that has them:
+with their SAN, Results and whole Games), which `protocol/` holds from `v3.0.0-rc.3`. A Game that
+ends by a resignation or an accepted draw is checked for its Moves only: that Result is a Game
+Event, which `src/game.js` reads, not a rule of chess. With an older `protocol/` that holds no
+rules vectors, `CHESSFAX_RULES_VECTORS` names a `vectors/` folder that does:
 
 ```sh
 CHESSFAX_RULES_VECTORS=<chessfax/protocol checkout>/vectors npm test
 ```
-
-Without that variable, `test/conformance.test.js` is skipped.
 
 ## Tests
 

@@ -50,13 +50,20 @@ test("results.json: the Result of a start Position, and the Result if the side t
 });
 
 test("games.json: whole Games, with no Result before the last Move", { skip }, () => {
+  const protocolResults = [];
   for (const c of cases("games.json")) {
     const game = replay(c.moves, c.start);
     assert.deepEqual(game.sans, c.san, c.name);
     assert.ok(game.ends.slice(0, -1).every((end) => end === null), `${c.name}: no Result before the last Move`);
-    const last = game.positions.at(-1);
-    assert.equal(canonicalFen(last), c.canonicalFen, c.name);
-    assert.equal(digest(last), c.digest, c.name);
-    assert.deepEqual(game.end, c.result, c.name);
+    const after = game.positions.slice(-c.moves.length);
+    assert.deepEqual(after.map(canonicalFen), c.fens, `${c.name}: the FEN after every Move`);
+    assert.deepEqual(after.map(digest), c.digests, `${c.name}: the digest after every Move`);
+    const last = c.events?.at(-1);
+    if (typeof last !== "object" || last === null) assert.deepEqual(game.end, c.result, c.name);
+    else if (last.kind === "outOfTime") assert.deepEqual(timeResult(game.positions.at(-1), last.side[0]), c.result, c.name);
+    else protocolResults.push(c.name);
   }
+  // A resignation or an accepted draw is a Game Event, not a rule of chess: src/game.js reads it, the
+  // rules do not. The vectors hold five such Games.
+  assert.equal(protocolResults.length, 5, protocolResults.join(", "));
 });
