@@ -166,6 +166,11 @@ export function resignEntry(state) {
   return base(state, "resign");
 }
 
+/** The `contactOffer` this Seat appends with its Contact key: the previous entry's `ply`, the next `seq`. */
+export function contactOfferEntry(state, contactKey) {
+  return { ...base(state, "contactOffer"), contactKey };
+}
+
 /** The `timeResult` this Seat appends when it is the first to read a Game the Relay closed by time. */
 export function timeResultEntry(state) {
   return { ...base(state, "timeResult"), result: timeResultOf(state) };

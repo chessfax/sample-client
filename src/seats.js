@@ -1,5 +1,5 @@
-// The local file of Seats: each Game's id, its seat secret and its pin, and the Ticket of a Find an
-// opponent in progress. A seat secret is the only proof that a Seat is yours, and there is no seat
+// The local file of Seats: each Game's id, its seat secret and its pin, the Ticket of a Find an
+// opponent in progress, and the Contacts (src/contact.js says what each holds). A seat secret is the only proof that a Seat is yours, and there is no seat
 // recovery, so the file is readable by its owner only, nothing in this client prints a secret, and
 // every change to the file is made under a lock on a fresh read of it.
 
@@ -152,4 +152,21 @@ export function findGame(seats, name) {
   const game = seats.games.find((g) => g.name === name);
   if (!game) throw new Error(`no Game named ${name}; run: chessfax games`);
   return game;
+}
+
+/** Adds a Contact under the next free short name ("c1", "c2", …) and returns it. Its counter starts at 1. */
+export function addContact(seats, contact) {
+  seats.contacts ??= [];
+  const names = new Set(seats.contacts.map((c) => c.name));
+  let n = 1;
+  while (names.has(`c${n}`)) n++;
+  const entry = { name: `c${n}`, ...contact, n: 1 };
+  seats.contacts.push(entry);
+  return entry;
+}
+
+export function findContact(seats, name) {
+  const contact = (seats.contacts ?? []).find((c) => c.name === name);
+  if (!contact) throw new Error(`no Contact named ${name}; run: chessfax contacts`);
+  return contact;
 }

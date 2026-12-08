@@ -8,15 +8,16 @@
 // by `new`, whose secret exists only in the Relay's answer.
 
 import { relayClient } from "./relay.js";
-import { loadSeats, updateSeats, addGame, findGame, newSeatSecret } from "./seats.js";
+import { loadSeats, updateSeats, addGame, findGame, addContact, findContact, newSeatSecret } from "./seats.js";
 import {
   readGame, moveEntry, drawOfferEntry, drawAcceptEntry, drawDeclineEntry, resignEntry,
-  timeResultEntry, needsTimeResult, OutOfSync, Unsupported,
+  timeResultEntry, needsTimeResult, contactOfferEntry, OutOfSync, Unsupported,
 } from "./game.js";
 import { checkGameInLog } from "./log.js";
 import { follow } from "./live.js";
 import { boardText } from "./rules.js";
 import { isRefusal, refusalLine } from "./referee.js";
+import { makeKeyPair, theirOffer, onRead, derive, inviteId } from "./contact.js";
 
 const SYNC_BATCH = 5;
 const MATCH_POLL_MS = 5_000;
@@ -213,7 +214,11 @@ async function readGames(ctx, games) {
     for (const [base, group] of byRelay) {
       const answer = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
       checkSyncAnswer(answer, group);
-      answer.results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
+      for (const [j, result] of answer.results.entries()) {
+        const state = result.ok ? readSafely(result.game) : { error: result.error };
+        states.set(group[j], state);
+        if (state.entries) await takeContactKey(ctx, group[j], state);
+      }
     }
   }
   return states;
@@ -416,4 +421,204 @@ export async function checkLog(ctx, { name }) {
     ctx.out(`Its Entry Hash ${found.h} and the proof lead to the day's Fingerprint ${found.fingerprint}.`);
   }
   return found;
+}
+
+// ---- Contacts (protocol.md "v3.2"; the shapes are described in src/contact.js) ----
+
+const applyPatch = (record, patch) => {
+  for (const [field, value] of Object.entries(patch)) {
+    if (value === undefined) delete record[field];
+    else record[field] = value;
+  }
+};
+
+/**
+ * One save: the changes to a Game's Contact fields and, when both keys are held, the new Contact. The
+ * Contact's secret and the deletion of both keys go in the same write, so a crash leaves the keys or the
+ * Contact, never neither.
+ */
+async function saveContactFields(ctx, game, patch, secret = null) {
+  const made = await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = seats.games.find((g) => g.gameId === game.gameId && g.relay === game.relay);
+    if (!saved) return null;
+    applyPatch(saved, patch);
+    return secret === null ? null : addContact(seats, { relay: game.relay, secret, from: game.name });
+  });
+  applyPatch(game, patch);
+  if (made) (ctx.notice ?? ctx.out)(`Contact ${made.name} made from Game ${game.name}. Invite it with: chessfax contact-invite ${made.name}`);
+}
+
+/**
+ * Runs on every read of a Game. Saves the other Seat's Contact key the first time it is read, and checks it.
+ * Then, since the Relay forgets a key only once both Seats have read past it, says that this Seat holds
+ * every entry: a read with `since` at the Game's latest `seq`. It does so while a key is still on the log,
+ * and only after the other key is saved. `since: 0`, which every other read here uses to replay the Game,
+ * would never let the Relay forget.
+ */
+async function takeContactKey(ctx, game, state) {
+  const { patch, secret } = onRead(game, theirOffer(state.entries, state.side));
+  if (Object.keys(patch).length > 0 || secret !== null) await saveContactFields(ctx, game, patch, secret);
+  if (state.entries.some((e) => e.kind === "contactOffer" && typeof e.contactKey === "string")) {
+    await ctx.relayFor(game.relay).sync([{ ...seatOf(game), since: state.latestSeq }]);
+  }
+}
+
+/**
+ * "Play again sometime": offers a Contact in a Game, once. The key pair is saved before the first send,
+ * so a retry sends the same key. An older Relay answers 400: the key pair is deleted and no offer was sent.
+ */
+export async function offerContact(ctx, { name }) {
+  const game = findGame(loadSeats(ctx.seatsPath), name);
+  if (game.fromContact) throw new Error(`Game ${name} started from a Contact Invite: you already hold that Contact`);
+  const state = await readOne(ctx, game);
+  if (game.contactSettled) throw new Error(`Game ${name} can make no Contact: its Contact offers are over`);
+  const sent = state.entries.some((e) => e.kind === "contactOffer" && e.side === state.side);
+  if (sent && !game.contactOffer) throw new Error(`Game ${name}: an earlier offer was lost, so this Game makes no Contact`);
+  if (state.status === "waiting") throw new Error("nobody has taken the other Seat yet");
+  if (!game.contactOffer) await saveContactFields(ctx, game, { contactOffer: makeKeyPair() });
+  if (!sent) {
+    const entry = contactOfferEntry(state, game.contactOffer.contactKey);
+    try {
+      await appendEntry(ctx, game, entry);
+    } catch (error) {
+      if (error.code === "seq_conflict") throw new Error(`your opponent acted first; offer again with: chessfax contact-offer ${name}`);
+      if (error.code === "bad_request") {
+        await saveContactFields(ctx, game, { contactOffer: undefined });
+        throw new Error("This Relay takes no Contact keys (it serves protocol 3.1 or older). No offer was sent.");
+      }
+      if (error.code !== "contact_already_offered") throw error;
+    }
+  }
+  if (game.theirKey === undefined) {
+    ctx.out(`Game ${name}: Contact offered. It is made when the other player offers too. Run: chessfax contacts`);
+    return null;
+  }
+  const { patch, secret } = derive(game);
+  await saveContactFields(ctx, game, patch, secret);
+  return secret;
+}
+
+/**
+ * Lists the Contacts and each one's next Contact Invite, and settles any invite this phone opened. First it
+ * reads every Game that may still make a Contact, which saves the other Seat's key whether or not this Seat has offered.
+ */
+export async function contacts(ctx) {
+  const open = loadSeats(ctx.seatsPath).games.filter((g) => !g.contactSettled && !g.fromContact);
+  if (open.length > 0) await readGames(ctx, open);
+  const seats = loadSeats(ctx.seatsPath);
+  for (const game of seats.games) {
+    if (game.contactOffer && !game.contactSettled) ctx.out(`Game ${game.name}: your Contact offer waits for the other player.`);
+    else if (game.theirKey !== undefined) ctx.out(`Game ${game.name}: the other player offered a Contact. To answer: chessfax contact-offer ${game.name}`);
+  }
+  if ((seats.contacts ?? []).length === 0) ctx.out("No Contacts.");
+  for (const contact of seats.contacts ?? []) ctx.out(`${contact.name}  ${await contactStatus(ctx, contact)}`);
+}
+
+async function contactStatus(ctx, contact) {
+  const relay = ctx.relayFor(contact.relay);
+  const { invite } = contact;
+  if (invite?.role === "redeem") return `you are accepting an invite: run chessfax contact-accept ${contact.name} again`;
+  if (invite?.gameId === undefined && invite?.role === "open") return `your invite is being opened: run chessfax contact-invite ${contact.name} again`;
+  if (invite) {
+    const answer = await relay.sync([{ gameId: invite.gameId, seatSecret: invite.seatSecret, since: 0 }]);
+    checkSyncAnswer(answer, [{ gameId: invite.gameId }]);
+    const [result] = answer.results;
+    if (!result.ok && result.error.code !== "game_not_found") throw new Error(`Contact ${contact.name}: ${result.error.code}`);
+    if (result.ok && result.game.status === "waiting") return "your invite is open";
+    if (result.ok) {
+      const game = await startContactGame(ctx, contact, invite);
+      return `your invite was accepted: Game ${game.name}, you play ${game.side}`;
+    }
+    await updateSeats(ctx.seatsPath, (seats) => delete findContact(seats, contact.name).invite);
+    return "your invite expired: no invite open";
+  }
+  try {
+    const found = await relay.readContactInvite({ contactInviteId: inviteId(contact.secret, contact.n) });
+    return `invites you: you play ${found.side}, ${daysText(found.timeControl.days)} per Move. To accept: chessfax contact-accept ${contact.name}`;
+  } catch (error) {
+    if (error.code !== "invite_not_found") throw error;
+    return `no invite open. To invite: chessfax contact-invite ${contact.name}`;
+  }
+}
+
+/** Saves the Game a Contact Invite started and moves `n`, in one write. */
+async function startContactGame(ctx, contact, invite) {
+  const game = await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = findContact(seats, contact.name);
+    delete saved.invite;
+    saved.n = invite.n + 1;
+    return addGame(seats, {
+      relay: contact.relay, gameId: invite.gameId, seatSecret: invite.seatSecret, side: invite.side, v: invite.v,
+      timeControl: invite.timeControl, fromContact: true,
+    });
+  });
+  return game;
+}
+
+/** Opens the Contact Invite at id(n). The seat secret is written first, so a retry takes the same Game. */
+export async function inviteContact(ctx, { name, side = "white", days = 3 }) {
+  const contact = findContact(loadSeats(ctx.seatsPath), name);
+  const timeControl = timeControlOf(days);
+  const invite = await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = findContact(seats, name);
+    if (saved.invite?.role === "redeem") throw new Error(`you are accepting an invite from ${name}: run chessfax contact-accept ${name} again`);
+    saved.invite ??= { role: "open", n: saved.n, seatSecret: newSeatSecret(), side, timeControl };
+    return saved.invite;
+  });
+  let opened;
+  try {
+    opened = await ctx.relayFor(contact.relay).openContactInvite({
+      contactInviteId: inviteId(contact.secret, invite.n), side: invite.side, timeControl: invite.timeControl, seatSecret: invite.seatSecret,
+    });
+  } catch (error) {
+    if (error.code !== "invite_used") throw error;
+    await updateSeats(ctx.seatsPath, (seats) => delete findContact(seats, name).invite);
+    ctx.out(`${name} invited you first. Run: chessfax contacts`);
+    return null;
+  }
+  await updateSeats(ctx.seatsPath, (seats) => {
+    Object.assign(findContact(seats, name).invite, { gameId: opened.gameId, v: opened.v, side: opened.side, timeControl: opened.timeControl });
+  });
+  ctx.out(`Invite open for 48 hours: you play ${opened.side}. When ${name} accepts, run: chessfax contacts`);
+  return opened;
+}
+
+/** The player's yes: takes the Seat of the Contact Invite at id(n). Nothing else ever redeems one. */
+export async function acceptContactInvite(ctx, { name }) {
+  const contact = findContact(loadSeats(ctx.seatsPath), name);
+  const invite = await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = findContact(seats, name);
+    if (saved.invite?.role === "open") throw new Error(`you have an invite open to ${name}: wait for it, or run chessfax contact-delete ${name}`);
+    saved.invite ??= { role: "redeem", n: saved.n, seatSecret: newSeatSecret() };
+    return saved.invite;
+  });
+  let taken;
+  try {
+    taken = await ctx.relayFor(contact.relay).redeemContactInvite({ contactInviteId: inviteId(contact.secret, invite.n), seatSecret: invite.seatSecret });
+  } catch (error) {
+    if (error.code !== "invite_not_found" && error.code !== "invite_used") throw error;
+    await updateSeats(ctx.seatsPath, (seats) => delete findContact(seats, name).invite);
+    ctx.out(`No invite from ${name} is open: it expired, was cancelled or was taken.`);
+    return null;
+  }
+  const game = await startContactGame(ctx, contact, { ...invite, gameId: taken.gameId, v: taken.v, side: taken.side, timeControl: taken.timeControl });
+  ctx.out(`Game ${game.name} with ${name}: you play ${game.side}.`);
+  return game;
+}
+
+/** Deletes a Contact: its secret and counter, and the invite this phone has open. The other phone is not told. */
+export async function deleteContact(ctx, { name }) {
+  const contact = findContact(loadSeats(ctx.seatsPath), name);
+  if (contact.invite?.role === "open") {
+    try {
+      await ctx.relayFor(contact.relay).cancelContactInvite({ contactInviteId: inviteId(contact.secret, contact.invite.n), seatSecret: contact.invite.seatSecret });
+    } catch (error) {
+      if (error.code === "invite_redeemed") throw new Error(`${name} just accepted your invite: run chessfax contacts first`);
+      if (error.code !== "game_not_found" && error.code !== "invite_not_found") throw error;
+    }
+  }
+  await updateSeats(ctx.seatsPath, (seats) => {
+    seats.contacts = seats.contacts.filter((c) => c.name !== name);
+  });
+  ctx.out(`Contact ${name} deleted.`);
 }

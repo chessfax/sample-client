@@ -29,8 +29,14 @@ const HELP = `Usage: chessfax [--relay URL] [--seats FILE] <command>
   play <GAME>                  Hold the live socket and type Moves, or draw, accept,
                                decline, resign. Falls back to polling.
   log <GAME>                   Check a finished Game in the Public Log.
+  contact-offer <GAME>         "Play again sometime": offer a Contact in a Game.
+  contacts                     Your Contacts, and whether one has invited you.
+  contact-invite <CONTACT> [--side S] [--days N]
+                               Invite a Contact to a Game.
+  contact-accept <CONTACT>     Accept the Contact's invite. Nothing else ever accepts one.
+  contact-delete <CONTACT>     Delete a Contact and cancel your open invite to it.
 
-GAME is the short name that new, redeem and find print (1, 2, …).
+GAME is the short name that new, redeem and find print (1, 2, …). CONTACT is c1, c2, …
 The Relay defaults to ${COMMONS}. Seats are kept in ${defaultSeatsPath()}
 (or $CHESSFAX_SEATS), readable by you only. No command prints a seat secret.`;
 
@@ -94,6 +100,14 @@ async function main(argv) {
       return;
     }
     case "log": need(1, "log <GAME>"); return commands.checkLog(ctx, { name: args[0] });
+    case "contact-offer": need(1, "contact-offer <GAME>"); return commands.offerContact(ctx, { name: args[0] });
+    case "contacts": return commands.contacts(ctx);
+    case "contact-invite":
+      need(1, "contact-invite <CONTACT>");
+      if (!["white", "black"].includes(values.side)) throw new Error("--side is white or black");
+      return commands.inviteContact(ctx, { name: args[0], side: values.side, days });
+    case "contact-accept": need(1, "contact-accept <CONTACT>"); return commands.acceptContactInvite(ctx, { name: args[0] });
+    case "contact-delete": need(1, "contact-delete <CONTACT>"); return commands.deleteContact(ctx, { name: args[0] });
     default: throw new Error(`unknown command ${command}; run chessfax --help`);
   }
 }
