@@ -1,7 +1,8 @@
 // A small stand-in for the Relay, for tests only: protocol v3.0 as protocol.md states it, for the
 // requests and rules this client uses, on node:http with a minimal WebSocket server. It is not the
-// Relay (github.com/chessfax/relay) and checks far less. It records the raw request line of every
-// request it receives, so a test can check that no id ever reached a path.
+// Relay (github.com/chessfax/relay) and checks far less: README.md, "What the fake relay does not
+// check", lists the difference. It records the raw request line of every request it receives, so a
+// test can check that no id ever reached a path.
 
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -34,6 +35,7 @@ const ROUTES = {
   "POST /v3/match": "matchOpen",
   "GET /v3/match": "matchRead",
   "POST /v3/match/cancel": "matchCancel",
+  "POST /v3/match/switch": "matchSwitch",
   "GET /v3/log": "logIndex",
   "POST /v3/log/day": "logDay",
   "POST /v3/log/entry": "logEntry",
@@ -64,12 +66,14 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
   const requests = [];
   const games = new Map();
   const tickets = new Map();
+  let ticketCount = 0;
   const liveTickets = new Map();
   const sockets = new Map();
   const waitingTickets = [];
   const pending = [];
   const sealed = [];
   const presenceAt = new Map();
+  const refusals = new Map();
 
   const seatHash = (secret) => sha256hex(secret);
   const sideOf = (game, secret) =>
@@ -85,6 +89,25 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     const major = Number(v.split(".")[0]);
     if (![1, 2, 3].includes(major)) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
     if (major !== 3) refuse(400, "bad_request");
+  };
+  const checkPin = (v) => {
+    if (typeof v !== "string" || !/^\d+\.\d+$/.test(v)) refuse(400, "bad_request");
+    if (!["1", "2", "3"].includes(v.split(".")[0])) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
+  };
+  /** Step 9 of "Order of checks (v3)": a missing id is 400, a malformed one 404, before the bearer. */
+  const checkGameId = (gameId) => {
+    if (gameId === undefined) refuse(400, "bad_request");
+    if (typeof gameId !== "string" || !HEX64.test(gameId)) refuse(404, "game_not_found");
+  };
+  /** Step 10: the append body's own format, before the bearer and before the Game is asked. */
+  const checkAppendBody = (body) => {
+    const KINDS = ["move", "resign", "drawOffer", "drawAccept", "drawDecline", "timeResult"];
+    if (!Number.isInteger(body.seq) || !Number.isInteger(body.ply) || !KINDS.includes(body.kind)) refuse(400, "bad_request");
+    if (typeof body.hash !== "string" || !HEX64.test(body.hash)) refuse(400, "bad_request");
+    if (body.kind === "move" && !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(body.uci ?? "")) refuse(400, "bad_request");
+    const carriesResult = (body.kind === "move" && body.end === true) || body.kind === "timeResult";
+    if (carriesResult !== (body.result !== undefined)) refuse(400, "bad_request");
+    if (body.result !== undefined && !["1-0", "0-1", "1/2-1/2"].includes(body.result)) refuse(400, "bad_request");
   };
   const checkTimeControl = (tc) => {
     if (!tc || typeof tc.kind !== "string") refuse(400, "bad_request");
@@ -139,37 +162,60 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     const latestSeq = latest?.seq ?? 0, latestPly = latest?.ply ?? 0;
     const { v, gameId, seq, ply, kind, uci, hash, end, result } = body;
     const same = game.entries[seq - 1];
-    if (same && same.side === side && same.kind === kind && same.uci === uci && same.hash === hash && same.ply === ply) {
+    if (same && same.side === side && same.kind === kind && same.uci === uci && same.hash === hash && same.ply === ply && same.result === result) {
       return { status: 200, body: { entry: same } };
     }
-    if (game.ended && kind !== "timeResult") refuse(409, "game_closed");
+    if (kind === "timeResult") {
+      if (!game.ended && !game.startedAt) refuse(409, "game_not_started");
+      if (!game.ended) refuse(409, "game_not_over");
+      if (game.ended.reason !== "time" || game.ended.result !== undefined) refuse(409, "game_closed");
+      const winner = game.ended.side === "white" ? "0-1" : "1-0";
+      if (![winner, "1/2-1/2"].includes(result)) refuse(400, "bad_request");
+    } else if (game.ended) refuse(409, "game_closed");
     if (seq !== latestSeq + 1) refuse(409, "seq_conflict", { latestSeq });
     const toMove = latestPly % 2 === 0 ? "white" : "black";
     const other = side === "white" ? "black" : "white";
     if (kind === "move") {
       if (ply !== latestPly + 1) refuse(400, "bad_request");
       if (side !== toMove) refuse(403, "not_your_turn");
-      if (end && !result) refuse(400, "bad_request");
     } else if (ply !== latestPly) refuse(400, "bad_request");
     if (kind === "drawOffer") {
       if (side === toMove || latestPly === 0) refuse(403, "not_your_turn");
       if (game.openDrawBy === side) refuse(409, "draw_already_offered");
     }
     if ((kind === "drawAccept" || kind === "drawDecline") && game.openDrawBy !== other) refuse(409, "no_draw_offer");
-    if (!["move", "resign", "drawOffer", "drawAccept", "drawDecline"].includes(kind)) refuse(400, "bad_request");
-    const entry = { v, gameId: game.gameId, seq, ply, side, kind, ...(uci ? { uci } : {}), ...(end ? { end, result } : {}), hash, serverTime: now() };
+    if (!["move", "resign", "drawOffer", "drawAccept", "drawDecline", "timeResult"].includes(kind)) refuse(400, "bad_request");
+    const entry = {
+      v, gameId: game.gameId, seq, ply, side, kind, ...(uci ? { uci } : {}), ...(end || kind === "timeResult" ? { result } : {}),
+      ...(end ? { end } : {}), hash, serverTime: now(),
+    };
     game.entries.push(entry);
     if (kind === "move" || kind === "drawDecline") game.openDrawBy = null;
     if (kind === "drawOffer") game.openDrawBy = side;
     if (kind === "move" && end) close(game, { reason: "final-move", result });
     if (kind === "resign") close(game, { reason: "resignation", side });
     if (kind === "drawAccept") close(game, { reason: "agreement" });
+    if (kind === "timeResult") game.ended = { ...game.ended, result };
     for (const s of ["white", "black"]) sockets.get(`${game.gameId}/${s}`)?.send({ type: "entry", entry });
     return { status: 201, body: { entry } };
   }
 
+  /** Pairs two Tickets into a new Game at the older one's Time Control, pinned "2.0". */
+  function pair(older, ticket) {
+    const game = newGame({ v: "2.0", timeControl: older.timeControl, startedAt: now() });
+    game.createdAt = game.startedAt;
+    const [a, b] = randomBytes(1)[0] % 2 ? [older, ticket] : [ticket, older];
+    Object.assign(a, { gameId: game.gameId, side: "white" });
+    Object.assign(b, { gameId: game.gameId, side: "black" });
+    game.seats = { white: a.key, black: b.key };
+  }
+
   function matchAnswer(ticket) {
-    if (ticket.gameId === null) return { status: "waiting", ticketExpiresAt: ticket.openedAt + 7 * DAY_MS };
+    if (ticket.gameId === null) {
+      const others = waitingTickets.filter((t) => t.order < ticket.order && t.timeControl.days !== ticket.timeControl.days);
+      const waitingTimeControls = [...new Map(others.map((t) => [t.timeControl.days, t.timeControl])).values()];
+      return { status: "waiting", ticketExpiresAt: ticket.openedAt + 7 * DAY_MS, ...(waitingTimeControls.length ? { waitingTimeControls } : {}) };
+    }
     const game = games.get(ticket.gameId);
     return { status: "matched", v: game.v, gameId: game.gameId, side: ticket.side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now() };
   }
@@ -207,7 +253,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       return { status: 200, body: { v: game.v, gameId: game.gameId, side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now() } };
     },
     cancel: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
+      checkGameId(body.gameId);
       if (bearer === null) refuse(401, "bad_seat_secret");
       const game = gameFor(body.gameId);
       if (sideOf(game, bearer) !== game.creator) refuse(401, "bad_seat_secret");
@@ -231,17 +277,17 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       return { status: 200, body: { results } };
     },
     append: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
-      if (!HEX64.test(body.gameId)) refuse(404, "game_not_found");
+      checkGameId(body.gameId);
+      checkAppendBody(body);
       if (bearer === null) refuse(401, "bad_seat_secret");
       const game = gameFor(body.gameId);
       const side = sideOf(game, bearer) ?? refuse(401, "bad_seat_secret");
       return append(game, side, body);
     },
     ticket: (body, bearer) => {
-      if (body.gameId === undefined) refuse(400, "bad_request");
-      const game = gameFor(body.gameId);
+      checkGameId(body.gameId);
       if (bearer === null) refuse(401, "bad_seat_secret");
+      const game = gameFor(body.gameId);
       const side = sideOf(game, bearer) ?? refuse(401, "bad_seat_secret");
       if (game.startedAt === null) refuse(409, "game_not_started");
       const ticket = randomBytes(100).toString("base64url");
@@ -253,25 +299,29 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       const key = seatHash(body.seatSecret);
       if (!tickets.has(key)) {
         checkTimeControl(body.timeControl);
-        const ticket = { key, timeControl: body.timeControl, openedAt: now(), gameId: null, side: null };
+        const ticket = { key, timeControl: body.timeControl, openedAt: now(), order: ++ticketCount, gameId: null, side: null };
         tickets.set(key, ticket);
         const i = waitingTickets.findIndex((t) => JSON.stringify(t.timeControl) === JSON.stringify(ticket.timeControl));
         if (i < 0) waitingTickets.push(ticket);
-        else {
-          const [older] = waitingTickets.splice(i, 1);
-          const game = newGame({ v: "2.0", timeControl: ticket.timeControl, startedAt: now() });
-          game.createdAt = game.startedAt;
-          const [a, b] = randomBytes(1)[0] % 2 ? [older, ticket] : [ticket, older];
-          Object.assign(a, { gameId: game.gameId, side: "white" });
-          Object.assign(b, { gameId: game.gameId, side: "black" });
-          game.seats = { white: a.key, black: b.key };
-        }
+        else pair(waitingTickets.splice(i, 1)[0], ticket);
       }
       return { status: 200, body: matchAnswer(tickets.get(key)) };
     },
     matchRead: (body, bearer) => {
       if (!SECRET.test(bearer ?? "")) refuse(401, "bad_seat_secret");
       const ticket = tickets.get(seatHash(bearer)) ?? refuse(404, "ticket_not_found");
+      return { status: 200, body: matchAnswer(ticket) };
+    },
+    matchSwitch: (body, bearer) => {
+      checkTimeControl(body.timeControl);
+      if (!SECRET.test(bearer ?? "")) refuse(401, "bad_seat_secret");
+      const ticket = tickets.get(seatHash(bearer)) ?? refuse(404, "ticket_not_found");
+      if (ticket.gameId !== null) refuse(409, "ticket_matched", matchAnswer(ticket));
+      const older = waitingTickets.find((t) => t.order < ticket.order && JSON.stringify(t.timeControl) === JSON.stringify(body.timeControl));
+      if (!older) refuse(409, "no_ticket_waiting");
+      waitingTickets.splice(waitingTickets.indexOf(older), 1);
+      waitingTickets.splice(waitingTickets.indexOf(ticket), 1);
+      pair(older, ticket);
       return { status: 200, body: matchAnswer(ticket) };
     },
     matchCancel: (body, bearer) => {
@@ -302,8 +352,9 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
 
   const server = createServer(async (req, res) => {
     requests.push({ method: req.method, url: req.url });
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
     const answer = (status, body) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
@@ -315,18 +366,22 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       if (!known) refuse(404, "not_found");
       if (!handler) refuse(405, "method_not_allowed");
       if (req.url.includes("?")) refuse(400, "bad_request");
-      if (raw.length > 4096) refuse(413, "body_too_large");
+      const injected = refusals.get(`${req.method} ${path}`);
+      if (injected) {
+        refusals.delete(`${req.method} ${path}`);
+        refuse(...injected);
+      }
+      if (bytes.length > 4096) refuse(413, "body_too_large");
       let body = null;
       if (req.method === "POST") {
         try {
-          body = JSON.parse(raw);
+          body = JSON.parse(bytes.toString("utf8"));
         } catch {
           refuse(400, "bad_request");
         }
         if (body === null || typeof body !== "object" || Array.isArray(body)) refuse(400, "bad_request");
-        if (handler === "append") {
-          if (typeof body.v !== "string" || ![1, 2, 3].includes(Number(body.v.split(".")[0]))) refuse(400, "unsupported_version", { majors: [1, 2, 3] });
-        } else checkV(body.v);
+        if (handler === "append") checkPin(body.v);
+        else checkV(body.v);
       }
       const { status, body: out } = handlers[handler](body, bearerOf(req));
       answer(status, out);
@@ -408,6 +463,21 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     dropSockets(code = 1001) {
       for (const conn of sockets.values()) conn.close(code);
     },
+    /** Answers the next request to [route] ("POST /v3/events") with this error, for one request. */
+    refuseNext(route, status, code, fields = {}) {
+      refusals.set(route, [status, code, fields]);
+    },
+    /** Sends [text] as it is, as one text frame, on every live socket. */
+    sendRaw(text) {
+      for (const conn of sockets.values()) conn.sendText(text);
+    },
+    /** Closes a Game by time, as the Relay does when the side to move's Deadline passes. Adds no entry. */
+    closeByTime(gameId) {
+      const game = games.get(gameId);
+      const plies = game.entries.findLast((e) => e.kind === "move")?.ply ?? 0;
+      game.ended = { reason: "time", side: plies % 2 === 0 ? "white" : "black" };
+      game.openDrawBy = null;
+    },
     /** Makes every live ticket fail to open, as a replaced ticket key does. */
     forgetTickets: () => liveTickets.clear(),
     close: () => new Promise((resolve) => {
@@ -458,6 +528,7 @@ function wsConnection(socket, { onText, onClose }) {
   socket.on("error", finish);
   return {
     send: (message) => !closed && frame(1, Buffer.from(JSON.stringify(message))),
+    sendText: (text) => !closed && frame(1, Buffer.from(text)),
     close: (code) => {
       if (closed) return;
       const payload = Buffer.alloc(2);

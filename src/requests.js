@@ -17,6 +17,7 @@ export const REQUESTS = {
   match_open: { method: "POST", path: "/v3/match" },
   match_read: { method: "GET", path: "/v3/match" },
   match_cancel: { method: "POST", path: "/v3/match/cancel" },
+  match_switch: { method: "POST", path: "/v3/match/switch" },
   contact_invite_open: { method: "POST", path: "/v3/contact-invites/open" },
   contact_invite_read: { method: "POST", path: "/v3/contact-invites/read" },
   contact_invite_redeem: { method: "POST", path: "/v3/contact-invites/redeem" },

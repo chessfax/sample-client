@@ -40,6 +40,7 @@ const CALLS = {
   match_open: (r, b) => r.openTicket(b),
   match_read: (r, b, s) => r.readTicket({ seatSecret: s }),
   match_cancel: (r, b, s) => r.cancelTicket({ seatSecret: s }),
+  match_switch: (r, b, s) => r.switchTicket({ ...b, seatSecret: s }),
   contact_invite_open: (r, b) => r.openContactInvite(b),
   contact_invite_read: (r, b) => r.readContactInvite(b),
   contact_invite_redeem: (r, b) => r.redeemContactInvite(b),

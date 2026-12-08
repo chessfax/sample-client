@@ -4,8 +4,8 @@
 import { request } from "./requests.js";
 import { send } from "./transport.js";
 
-export function relayClient(base, fetchImpl = fetch) {
-  const call = async (name, options) => (await send(base, request(name, options), fetchImpl)).body;
+export function relayClient(base, fetchImpl = fetch, timeoutMs = undefined) {
+  const call = async (name, options) => (await send(base, request(name, options), fetchImpl, timeoutMs)).body;
   return {
     base,
     health: () => call("health"),
@@ -29,6 +29,8 @@ export function relayClient(base, fetchImpl = fetch) {
     openTicket: ({ timeControl, seatSecret }) => call("match_open", { body: { timeControl, seatSecret } }),
     readTicket: ({ seatSecret }) => call("match_read", { bearer: seatSecret }),
     cancelTicket: ({ seatSecret }) => call("match_cancel", { body: {}, bearer: seatSecret }),
+    /** Pairs a waiting Ticket with an older Ticket waiting at [timeControl], one of its `waitingTimeControls`. */
+    switchTicket: ({ seatSecret, timeControl }) => call("match_switch", { body: { timeControl }, bearer: seatSecret }),
 
     openContactInvite: ({ contactInviteId, side, timeControl, seatSecret }) =>
       call("contact_invite_open", { body: { contactInviteId, side, timeControl, seatSecret } }),

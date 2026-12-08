@@ -2,13 +2,16 @@
 // which Relay, how to print) so that tests can run two clients side by side.
 //
 // A seat secret this client chooses (redeem, Find an opponent) is written to the Seats file before
-// the request is sent, so a retry after a lost answer takes the same Seat (protocol.md [W9]).
+// the request is sent, so a retry after a lost answer takes the same Seat (protocol.md [W9]). Every
+// change to the Seats file goes through updateSeats: a lock, a fresh read, then the write, so two
+// commands at once never lose each other's Seats. No lock is held while waiting on the Relay, except
+// by `new`, whose secret exists only in the Relay's answer.
 
 import { relayClient } from "./relay.js";
-import { loadSeats, saveSeats, addGame, findGame, newSeatSecret } from "./seats.js";
+import { loadSeats, updateSeats, addGame, findGame, newSeatSecret } from "./seats.js";
 import {
   readGame, moveEntry, drawOfferEntry, drawAcceptEntry, drawDeclineEntry, resignEntry,
-  timeResultEntry, needsTimeResult, OutOfSync,
+  timeResultEntry, needsTimeResult, OutOfSync, Unsupported,
 } from "./game.js";
 import { checkGameInLog } from "./log.js";
 import { follow } from "./live.js";
@@ -34,43 +37,74 @@ export async function health(ctx) {
   return h;
 }
 
-/** Creates a Game with an Invite Code. The Relay makes this Seat's secret and returns it once. */
+/**
+ * Creates a Game with an Invite Code. The Relay makes this Seat's secret and returns it once, so the
+ * Seats file is locked, read and proved writable before the request, and the Invite Code is printed
+ * only once the secret is saved.
+ */
 export async function newGame(ctx, { side = "white", days = 3 }) {
   const relay = ctx.relayFor(ctx.defaultRelay);
-  const created = await relay.createGame({ side, timeControl: timeControlOf(days) });
-  const seats = loadSeats(ctx.seatsPath);
-  const game = addGame(seats, {
-    relay: ctx.defaultRelay, gameId: created.gameId, seatSecret: created.seatSecret, side: created.side,
-    v: created.v, timeControl: created.timeControl,
+  const timeControl = timeControlOf(days);
+  const { game, inviteCode } = await updateSeats(ctx.seatsPath, async (seats, write) => {
+    write();
+    const created = await relay.createGame({ side, timeControl });
+    const game = addGame(seats, {
+      relay: ctx.defaultRelay, gameId: created.gameId, seatSecret: created.seatSecret, side: created.side,
+      v: created.v, timeControl: created.timeControl,
+    });
+    return { game, inviteCode: created.inviteCode };
   });
-  saveSeats(ctx.seatsPath, seats);
-  ctx.out(`Game ${game.name}: you play ${created.side}. Give your opponent this Invite Code: ${created.inviteCode}`);
+  ctx.out(`Game ${game.name}: you play ${game.side}. Give your opponent this Invite Code: ${inviteCode}`);
   ctx.out(`It works once and expires in 48 hours.`);
-  return { game, inviteCode: created.inviteCode };
+  return { game, inviteCode };
 }
 
+const CODE_ALPHABET = /^[0-9A-HJKMNP-TV-Z]{8}$/;
+
+/** An Invite Code as the Relay reads it (protocol.md): case, "-" and spaces ignored, O as 0, I and L as 1. */
+export function normalInviteCode(text) {
+  const code = text.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+  if (!CODE_ALPHABET.test(code)) throw new Error(`${text} is not an Invite Code (8 letters and digits, such as ABCD-EFGH)`);
+  return `${code.slice(0, 4)}-${code.slice(4)}`;
+}
+
+// Answers after which a pending redeem can never succeed with its secret.
+const REDEEM_REFUSED = new Set(["invite_not_found", "invite_used", "bad_request"]);
+
 /** Takes the other Seat of a Game with an Invite Code. */
-export async function redeem(ctx, { code }) {
-  const seats = loadSeats(ctx.seatsPath);
-  const retry = seats.redeeming?.inviteCode === code && seats.redeeming.relay === ctx.defaultRelay;
-  const pending = retry ? seats.redeeming : { relay: ctx.defaultRelay, inviteCode: code, seatSecret: newSeatSecret() };
-  seats.redeeming = pending;
-  saveSeats(ctx.seatsPath, seats);
-  const taken = await ctx.relayFor(ctx.defaultRelay).redeemInvite({ inviteCode: code, seatSecret: pending.seatSecret });
-  delete seats.redeeming;
-  const game = addGame(seats, {
-    relay: ctx.defaultRelay, gameId: taken.gameId, seatSecret: pending.seatSecret, side: taken.side,
-    v: taken.v, timeControl: taken.timeControl,
+export async function redeem(ctx, { code: text }) {
+  const code = normalInviteCode(text);
+  const pending = await updateSeats(ctx.seatsPath, (seats) => {
+    const retry = seats.redeeming?.inviteCode === code && seats.redeeming.relay === ctx.defaultRelay;
+    if (!retry) seats.redeeming = { relay: ctx.defaultRelay, inviteCode: code, seatSecret: newSeatSecret() };
+    return seats.redeeming;
   });
-  saveSeats(ctx.seatsPath, seats);
-  ctx.out(`Game ${game.name}: you play ${taken.side}.`);
+  const ours = (seats) => seats.redeeming?.seatSecret === pending.seatSecret;
+  let taken;
+  try {
+    taken = await ctx.relayFor(pending.relay).redeemInvite({ inviteCode: code, seatSecret: pending.seatSecret });
+  } catch (error) {
+    if (REDEEM_REFUSED.has(error.code)) {
+      await updateSeats(ctx.seatsPath, (seats) => {
+        if (ours(seats)) delete seats.redeeming;
+      });
+    }
+    throw error;
+  }
+  const game = await updateSeats(ctx.seatsPath, (seats) => {
+    if (ours(seats)) delete seats.redeeming;
+    return addGame(seats, {
+      relay: pending.relay, gameId: taken.gameId, seatSecret: pending.seatSecret, side: taken.side,
+      v: taken.v, timeControl: taken.timeControl,
+    });
+  });
+  ctx.out(`Game ${game.name}: you play ${game.side}.`);
   return game;
 }
 
 /** Cancels this Seat's unredeemed Invite Code. */
 export async function cancelInvite(ctx, { name }) {
-  const seats = loadSeats(ctx.seatsPath);
-  const game = findGame(seats, name);
+  const game = findGame(loadSeats(ctx.seatsPath), name);
   try {
     await ctx.relayFor(game.relay).cancelInvite(seatOf(game));
   } catch (error) {
@@ -80,93 +114,162 @@ export async function cancelInvite(ctx, { name }) {
     }
     if (error.code !== "game_not_found") throw error;
   }
-  seats.games = seats.games.filter((g) => g !== game);
-  saveSeats(ctx.seatsPath, seats);
+  await updateSeats(ctx.seatsPath, (seats) => {
+    seats.games = seats.games.filter((g) => !(g.gameId === game.gameId && g.relay === game.relay));
+  });
   ctx.out(`Game ${name} cancelled.`);
 }
 
 /** Find an opponent: opens a Ticket and, unless [wait] is false, reads it until it is matched. */
 export async function find(ctx, { days = 3, wait = true }) {
-  const seats = loadSeats(ctx.seatsPath);
-  if (!seats.ticket) {
-    seats.ticket = { relay: ctx.defaultRelay, seatSecret: newSeatSecret(), timeControl: timeControlOf(days) };
-    saveSeats(ctx.seatsPath, seats);
-  }
-  const { ticket } = seats;
+  const ticket = await updateSeats(ctx.seatsPath, (seats) => {
+    seats.ticket ??= { relay: ctx.defaultRelay, seatSecret: newSeatSecret(), timeControl: timeControlOf(days) };
+    return seats.ticket;
+  });
   const relay = ctx.relayFor(ticket.relay);
   let answer = await relay.openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
-  if (answer.status === "waiting") ctx.out("Waiting for an opponent on the same Time Control…");
+  if (answer.status === "waiting") {
+    ctx.out("Waiting for an opponent on the same Time Control…");
+    const others = answer.waitingTimeControls ?? [];
+    if (others.length) ctx.out(`Someone has waited longer at ${others.map((t) => daysText(t.days)).join(", ")}. To play there: switch-find --days ${others[0].days}`);
+  }
   while (answer.status === "waiting" && wait) {
     await new Promise((resolve) => setTimeout(resolve, ctx.matchPollMs ?? MATCH_POLL_MS));
     answer = await relay.readTicket({ seatSecret: ticket.seatSecret });
   }
   if (answer.status !== "matched") return null;
-  return takeMatch(ctx, seats, answer);
+  return takeMatch(ctx, ticket, answer);
 }
 
-function takeMatch(ctx, seats, matched) {
-  const { ticket } = seats;
-  const game = addGame(seats, {
-    relay: ticket.relay, gameId: matched.gameId, seatSecret: ticket.seatSecret, side: matched.side,
-    v: matched.v, timeControl: matched.timeControl,
+/** Saves the Game a Ticket was matched to, on a fresh read of the Seats file, and closes the Ticket. */
+async function takeMatch(ctx, ticket, matched) {
+  const game = await updateSeats(ctx.seatsPath, (seats) => {
+    if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
+    return addGame(seats, {
+      relay: ticket.relay, gameId: matched.gameId, seatSecret: ticket.seatSecret, side: matched.side,
+      v: matched.v, timeControl: matched.timeControl,
+    });
   });
-  seats.ticket = null;
-  saveSeats(ctx.seatsPath, seats);
-  ctx.out(`Matched. Game ${game.name}: you play ${matched.side}.`);
+  ctx.out(`Matched. Game ${game.name}: you play ${game.side}.`);
   return game;
 }
 
-/** Cancels the waiting Ticket, or takes the Game when the Matchmaker paired it first. */
-export async function cancelFind(ctx) {
-  const seats = loadSeats(ctx.seatsPath);
-  if (!seats.ticket) {
+/**
+ * Switches the waiting Ticket to [days], where an older Ticket waits ("Switching Time Control"): the
+ * Game is the older Ticket's Time Control. When that player was matched first, the Ticket keeps waiting.
+ */
+export async function switchFind(ctx, { days }) {
+  const { ticket } = loadSeats(ctx.seatsPath);
+  if (!ticket) {
     ctx.out("No Find an opponent in progress.");
     return null;
   }
   try {
-    await ctx.relayFor(seats.ticket.relay).cancelTicket({ seatSecret: seats.ticket.seatSecret });
+    return takeMatch(ctx, ticket, await ctx.relayFor(ticket.relay).switchTicket({ seatSecret: ticket.seatSecret, timeControl: timeControlOf(days) }));
   } catch (error) {
-    if (error.code === "ticket_matched") return takeMatch(ctx, seats, error.fields);
+    if (error.code === "ticket_matched") return takeMatch(ctx, ticket, error.fields);
+    if (error.code === "no_ticket_waiting") {
+      ctx.out(`That player was just matched. Still waiting at ${daysText(ticket.timeControl.days)}.`);
+      return null;
+    }
     if (error.code !== "ticket_not_found") throw error;
   }
-  seats.ticket = null;
-  saveSeats(ctx.seatsPath, seats);
+  await updateSeats(ctx.seatsPath, (seats) => {
+    if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
+  });
+  ctx.out("The Ticket expired. Run find again.");
+  return null;
+}
+
+const daysText = (days) => (days === 1 ? "1 day" : `${days} days`);
+
+/** Cancels the waiting Ticket, or takes the Game when the Matchmaker paired it first. */
+export async function cancelFind(ctx) {
+  const { ticket } = loadSeats(ctx.seatsPath);
+  if (!ticket) {
+    ctx.out("No Find an opponent in progress.");
+    return null;
+  }
+  try {
+    await ctx.relayFor(ticket.relay).cancelTicket({ seatSecret: ticket.seatSecret });
+  } catch (error) {
+    if (error.code === "ticket_matched") return takeMatch(ctx, ticket, error.fields);
+    if (error.code !== "ticket_not_found") throw error;
+  }
+  await updateSeats(ctx.seatsPath, (seats) => {
+    if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
+  });
   ctx.out("Find an opponent cancelled.");
   return null;
 }
 
-/** Reads Games through `POST /v3/sync`, five at a time, and appends a `timeResult` where one is due. */
+/** Reads Games through `POST /v3/sync`, five at a time. Only reads: it never appends. */
 async function readGames(ctx, games) {
   const states = new Map();
   for (let i = 0; i < games.length; i += SYNC_BATCH) {
     const batch = games.slice(i, i + SYNC_BATCH);
     const byRelay = Map.groupBy(batch, (g) => g.relay);
     for (const [base, group] of byRelay) {
-      const { results } = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
-      results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
+      const answer = await ctx.relayFor(base).sync(group.map((g) => ({ ...seatOf(g), since: 0 })));
+      checkSyncAnswer(answer, group);
+      answer.results.forEach((result, j) => states.set(group[j], result.ok ? readSafely(result.game) : { error: result.error }));
     }
-  }
-  for (const [game, state] of states) {
-    if (state.error || state.outOfSync || !needsTimeResult(state)) continue;
-    await appendEntry(ctx, game, timeResultEntry(state));
-    states.set(game, (await readGames(ctx, [game])).get(game));
   }
   return states;
 }
+
+/** A sync answer holds one result per Game asked for, in the same order, each for that Game. */
+function checkSyncAnswer(answer, group) {
+  const results = answer?.results;
+  const fits = Array.isArray(results) && results.length === group.length && results.every((r, j) =>
+    r !== null && typeof r === "object" && r.gameId === group[j].gameId &&
+    (r.ok === true ? r.game?.gameId === group[j].gameId && Array.isArray(r.game.entries) : r.ok === false && typeof r.error?.code === "string"));
+  if (!fits) throw new Error("the relay's sync answer does not match the Games asked for");
+}
+
+const TIME_RESULT_TRIES = 2;
+
+/**
+ * Appends the `timeResult` of each Game the Relay closed by time that has none yet, then reads it
+ * again. When the other Seat appended first (`game_closed`, `seq_conflict`), the read shows its
+ * entry. Tries at most twice per Game.
+ */
+async function appendTimeResults(ctx, states) {
+  for (const [game, first] of states) {
+    let state = first;
+    for (let i = 0; i < TIME_RESULT_TRIES && isDue(state); i++) {
+      try {
+        await appendEntry(ctx, game, timeResultEntry(state));
+      } catch (error) {
+        if (error.code !== "game_closed" && error.code !== "seq_conflict") throw error;
+      }
+      state = (await readGames(ctx, [game])).get(game);
+    }
+    states.set(game, state);
+  }
+  return states;
+}
+
+const isDue = (state) => !state.error && !state.outOfSync && !state.unsupported && needsTimeResult(state);
 
 function readSafely(game) {
   try {
     return readGame(game);
   } catch (error) {
     if (error instanceof OutOfSync) return { outOfSync: error.message, v: game.v };
+    if (error instanceof Unsupported) return { unsupported: error.message, v: game.v };
     throw error;
   }
 }
 
-async function readOne(ctx, game) {
-  const state = (await readGames(ctx, [game])).get(game);
+/** Reads one Game; with [settle], first appends its `timeResult` when one is due. */
+async function readOne(ctx, game, { settle = false } = {}) {
+  let states = await readGames(ctx, [game]);
+  if (settle) states = await appendTimeResults(ctx, states);
+  const state = states.get(game);
   if (state.error) throw new Error(`Game ${game.name}: ${state.error.code}`);
   if (state.outOfSync) throw new Error(`Game ${game.name} is out of sync: ${state.outOfSync}`);
+  if (state.unsupported) throw new Error(`Game ${game.name}: ${state.unsupported}. Update the client.`);
   return state;
 }
 
@@ -177,6 +280,7 @@ function appendEntry(ctx, game, entry) {
 export const summary = (state) => {
   if (state.error) return state.error.code;
   if (state.outOfSync) return `out of sync (${state.outOfSync})`;
+  if (state.unsupported) return `not playable by this client (${state.unsupported})`;
   if (state.status === "waiting") return "waiting for the other Seat";
   if (state.status === "closed") return `over: ${state.result ?? "result to come"} (${state.ended.reason})`;
   const draw = state.openDrawBy && state.openDrawBy !== state.side ? ", draw offered to you" : "";
@@ -188,14 +292,14 @@ export async function games(ctx) {
   const seats = loadSeats(ctx.seatsPath);
   if (seats.ticket) ctx.out(`Find an opponent: waiting (days ${seats.ticket.timeControl.days})`);
   if (seats.games.length === 0) ctx.out("No Games. Start one with: chessfax new");
-  const states = await readGames(ctx, seats.games);
+  const states = await appendTimeResults(ctx, await readGames(ctx, seats.games));
   for (const game of seats.games) ctx.out(`${game.name}  ${game.side.padEnd(5)}  ${summary(states.get(game))}`);
   return states;
 }
 
 export async function show(ctx, { name }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
-  const state = await readOne(ctx, game);
+  const state = await readOne(ctx, game, { settle: true });
   printGame(ctx, game, state);
   return state;
 }
@@ -219,7 +323,7 @@ const ACTIONS = {
 /** Appends one entry: a Move (SAN or UCI), a draw offer or answer, or a resignation. */
 export async function act(ctx, { name, action, text }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
-  const state = await readOne(ctx, game);
+  const state = await readOne(ctx, game, { settle: true });
   const entry = ACTIONS[action](state, text);
   try {
     await appendEntry(ctx, game, entry);
@@ -241,7 +345,7 @@ export async function play(ctx, { name, input = null, signal }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
   let lastSeq = -1;
   const readAndPrint = async () => {
-    const state = await readOne(ctx, game);
+    const state = await readOne(ctx, game, { settle: true });
     if (state.latestSeq !== lastSeq) printGame(ctx, game, state);
     lastSeq = state.latestSeq;
     return state;
