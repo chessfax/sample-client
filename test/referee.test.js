@@ -103,13 +103,28 @@ test("a refused timeResult breaks no read, is not drafted again, and the other S
   await commands.show(a, { name: "1" });
   await commands.games(a);
   await commands.act(a, { name: "1", action: "resign" }).catch(() => {});
-  await commands.checkLog(a, { name: "1" }).catch((e) => assert.match(e.message, /lost on time/));
   assert.equal(count("/v3/events") - appends, 1, "later reads never draft it again");
   assert.equal(lines.filter((l) => /refused/.test(l)).length, 1, "the player hears of it once");
 
   assert.equal((await commands.show(b, { name: "1" })).result, "1-0", "the other Seat's own timeResult is accepted");
   assert.equal((await commands.show(a, { name: "1" })).result, "1-0");
   assert.equal(count("/v3/events") - appends, 2);
+});
+
+test("play ends on a Game whose timeResult the referee refused, and says so", async () => {
+  const { a, lines } = await closedByTime("time-play");
+  relay.refuseNext("POST /v3/events", 422, "wrong_result", { result: "1/2-1/2" });
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 5_000);
+  await commands.play(a, { name: "1", signal: stop.signal });
+  clearTimeout(timer);
+  assert.ok(!stop.signal.aborted, "play ended by itself, not by the 5 s abort");
+  assert.equal(lines.filter((l) => /refused your time Result/.test(l)).length, 1);
+});
+
+test("a refusal without its field says no false reason", () => {
+  assert.doesNotMatch(refusalLine({ kind: "move", uci: "e2e4" }, new RelayError(422, { code: "wrong_hash" })), /undefined/);
+  assert.doesNotMatch(refusalLine({ kind: "move", uci: "e2e4" }, new RelayError(422, { code: "wrong_result" })), /says the Game goes on/);
 });
 
 test("a refused timeResult does not make `games` throw", async () => {

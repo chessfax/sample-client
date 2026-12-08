@@ -263,8 +263,11 @@ async function dropTimeResult(ctx, game, entry, error) {
     const saved = seats.games.find((g) => g.gameId === game.gameId && g.relay === game.relay);
     if (saved) saved.timeResultRefused = true;
   });
-  ctx.out(refusalLine(entry, error));
+  (ctx.notice ?? ctx.out)(refusalLine(entry, error));
 }
+
+const refusedTimeResult = (ctx, game) =>
+  game.timeResultRefused || Boolean(loadSeats(ctx.seatsPath).games.find((g) => g.gameId === game.gameId && g.relay === game.relay)?.timeResultRefused);
 
 const isDue = (game, state) => !game.timeResultRefused && !state.error && !state.outOfSync && !state.unsupported && needsTimeResult(state);
 
@@ -375,7 +378,8 @@ export async function play(ctx, { name, input = null, signal }) {
     const text = line.trim();
     if (!text) return;
     try {
-      await act({ ...ctx, out: () => {} }, { name, action: words[text] ?? "move", text });
+      // play prints the Game itself; a refused timeResult found on the way is still said.
+      await act({ ...ctx, out: () => {}, notice: ctx.out }, { name, action: words[text] ?? "move", text });
     } catch (error) {
       ctx.out(error.message);
     }
@@ -385,7 +389,8 @@ export async function play(ctx, { name, input = null, signal }) {
     relay: ctx.relayFor(game.relay),
     seat: seatOf(game),
     readGame: readAndPrint,
-    isOver: (state) => state.status === "closed" && !needsTimeResult(state),
+    // A Game whose timeResult the referee refused is over for this Seat: only the other can settle it.
+    isOver: (state) => state.status === "closed" && (!needsTimeResult(state) || refusedTimeResult(ctx, game)),
     onPresence: (message) => {
       if (message.live !== presence) ctx.out(message.live ? "Live: your opponent has this Game open." : "Your opponent is away.");
       presence = message.live;

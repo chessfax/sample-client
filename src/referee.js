@@ -22,8 +22,9 @@ const entryText = (entry) => (entry.kind === "move" ? `Move ${entry.uci}` : (KIN
 /** What the rules gave instead, as the refusal says it, for the player's log. */
 function whyText(error) {
   if (error.code === "illegal_move") return "it is not a legal Move there";
-  if (error.code === "wrong_hash") return `its digest is not the Position's; the relay's is ${error.fields.hash}`;
-  const rule = error.fields.result ?? null;
+  if (error.code === "wrong_hash") return "hash" in (error.fields ?? {}) ? `its digest is not the Position's; the relay's is ${error.fields.hash}` : "its digest is not the Position's";
+  if (!("result" in (error.fields ?? {}))) return "its Result is not the rules'";
+  const rule = error.fields.result;
   return `its Result is not the rules' (the relay says ${rule === null ? "the Game goes on" : rule})`;
 }
 
