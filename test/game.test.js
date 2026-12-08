@@ -111,6 +111,22 @@ test("Find an opponent pairs two clients; a draw offer is declined, then another
   assert.equal((await commands.checkLog(black.ctx, { name: name(black) })).redacted, false);
 });
 
+test("switch-find joins a player who waited longer at another Time Control; no_ticket_waiting keeps waiting", async () => {
+  const a = client("nora");
+  const b = client("omar");
+  await commands.find(a.ctx, { days: 7, wait: false });
+  await commands.find(b.ctx, { days: 1, wait: false });
+  assert.equal(b.last(), "Someone has waited longer at 7 days. To play there: switch-find --days 7");
+  assert.equal(await commands.switchFind(b.ctx, { days: 3 }), null);
+  assert.equal(b.last(), "That player was just matched. Still waiting at 1 day.");
+  const game = await commands.switchFind(b.ctx, { days: 7 });
+  assert.deepEqual(game.timeControl, { kind: "correspondence", days: 7 });
+  assert.equal(loadSeats(b.ctx.seatsPath).ticket, null);
+  const theirs = await commands.cancelFind(a.ctx);
+  assert.equal(theirs.gameId, game.gameId);
+  assert.notEqual(theirs.side, game.side);
+});
+
 test("cancel-find answers with the Game when the Matchmaker paired the Ticket first", async () => {
   const a = client("erin");
   const b = client("frank");

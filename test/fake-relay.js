@@ -35,6 +35,7 @@ const ROUTES = {
   "POST /v3/match": "matchOpen",
   "GET /v3/match": "matchRead",
   "POST /v3/match/cancel": "matchCancel",
+  "POST /v3/match/switch": "matchSwitch",
   "GET /v3/log": "logIndex",
   "POST /v3/log/day": "logDay",
   "POST /v3/log/entry": "logEntry",
@@ -65,6 +66,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
   const requests = [];
   const games = new Map();
   const tickets = new Map();
+  let ticketCount = 0;
   const liveTickets = new Map();
   const sockets = new Map();
   const waitingTickets = [];
@@ -198,8 +200,22 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     return { status: 201, body: { entry } };
   }
 
+  /** Pairs two Tickets into a new Game at the older one's Time Control, pinned "2.0". */
+  function pair(older, ticket) {
+    const game = newGame({ v: "2.0", timeControl: older.timeControl, startedAt: now() });
+    game.createdAt = game.startedAt;
+    const [a, b] = randomBytes(1)[0] % 2 ? [older, ticket] : [ticket, older];
+    Object.assign(a, { gameId: game.gameId, side: "white" });
+    Object.assign(b, { gameId: game.gameId, side: "black" });
+    game.seats = { white: a.key, black: b.key };
+  }
+
   function matchAnswer(ticket) {
-    if (ticket.gameId === null) return { status: "waiting", ticketExpiresAt: ticket.openedAt + 7 * DAY_MS };
+    if (ticket.gameId === null) {
+      const others = waitingTickets.filter((t) => t.order < ticket.order && t.timeControl.days !== ticket.timeControl.days);
+      const waitingTimeControls = [...new Map(others.map((t) => [t.timeControl.days, t.timeControl])).values()];
+      return { status: "waiting", ticketExpiresAt: ticket.openedAt + 7 * DAY_MS, ...(waitingTimeControls.length ? { waitingTimeControls } : {}) };
+    }
     const game = games.get(ticket.gameId);
     return { status: "matched", v: game.v, gameId: game.gameId, side: ticket.side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now() };
   }
@@ -283,25 +299,29 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       const key = seatHash(body.seatSecret);
       if (!tickets.has(key)) {
         checkTimeControl(body.timeControl);
-        const ticket = { key, timeControl: body.timeControl, openedAt: now(), gameId: null, side: null };
+        const ticket = { key, timeControl: body.timeControl, openedAt: now(), order: ++ticketCount, gameId: null, side: null };
         tickets.set(key, ticket);
         const i = waitingTickets.findIndex((t) => JSON.stringify(t.timeControl) === JSON.stringify(ticket.timeControl));
         if (i < 0) waitingTickets.push(ticket);
-        else {
-          const [older] = waitingTickets.splice(i, 1);
-          const game = newGame({ v: "2.0", timeControl: ticket.timeControl, startedAt: now() });
-          game.createdAt = game.startedAt;
-          const [a, b] = randomBytes(1)[0] % 2 ? [older, ticket] : [ticket, older];
-          Object.assign(a, { gameId: game.gameId, side: "white" });
-          Object.assign(b, { gameId: game.gameId, side: "black" });
-          game.seats = { white: a.key, black: b.key };
-        }
+        else pair(waitingTickets.splice(i, 1)[0], ticket);
       }
       return { status: 200, body: matchAnswer(tickets.get(key)) };
     },
     matchRead: (body, bearer) => {
       if (!SECRET.test(bearer ?? "")) refuse(401, "bad_seat_secret");
       const ticket = tickets.get(seatHash(bearer)) ?? refuse(404, "ticket_not_found");
+      return { status: 200, body: matchAnswer(ticket) };
+    },
+    matchSwitch: (body, bearer) => {
+      checkTimeControl(body.timeControl);
+      if (!SECRET.test(bearer ?? "")) refuse(401, "bad_seat_secret");
+      const ticket = tickets.get(seatHash(bearer)) ?? refuse(404, "ticket_not_found");
+      if (ticket.gameId !== null) refuse(409, "ticket_matched", matchAnswer(ticket));
+      const older = waitingTickets.find((t) => t.order < ticket.order && JSON.stringify(t.timeControl) === JSON.stringify(body.timeControl));
+      if (!older) refuse(409, "no_ticket_waiting");
+      waitingTickets.splice(waitingTickets.indexOf(older), 1);
+      waitingTickets.splice(waitingTickets.indexOf(ticket), 1);
+      pair(older, ticket);
       return { status: 200, body: matchAnswer(ticket) };
     },
     matchCancel: (body, bearer) => {

@@ -1,4 +1,4 @@
-# Relay protocol, v1.0, v2.0 and v3.0
+# Relay protocol, v1.0, v2.0, v2.1 and v3.0
 
 The contract between the Chess Tool and the Relay (ADR 0002). The Relay keeps each Correspondence
 Game's Game Events in order, stamps them with its own time, and passes them between the two Seats.
@@ -9,11 +9,14 @@ Relay keeps the Result a phone sends (on a final Move or a `timeResult`) without
 The Relay serves three majors. v1.0 is the protocol of Chess 0.6.x and earlier, and every Game
 created with it keeps speaking it. v2.0 is the protocol of the Play online release (Chess 0.7.0): a
 typed Time Control, losing on time without a claim (ADR 0006), Find an opponent, Contacts, and the
-Public Log (ADR 0005). v3.0 is v2.0 with no id in any request path or query string, so that no
-id a v3 client sends appears in Cloudflare's record of requests; "What the record still shows (v3)"
-lists what that record still holds. A Game keeps its pin whichever major a request is sent on. The "Conventions", "Versions",
-"Errors" and "Endpoints" sections apply to all three. The "v1.0" section is unchanged from the v1.0
-spec. The "v2.0" section says what v2.0 changes and adds, and the "v3.0" section what v3.0 changes.
+Public Log (ADR 0005). v2.1 adds one thing to Find an opponent: a waiting Ticket hears which other
+Time Controls have a Ticket waiting, and may switch to one of them (see "Switching Time Control
+(v2.1)"); nothing a 2.0 client sends or reads changes. v3.0 is v2.1 with no id in any request path
+or query string, so that no id a v3 client sends appears in Cloudflare's record of requests; "What
+the record still shows (v3)" lists what that record still holds. A Game keeps its pin whichever
+major a request is sent on. The "Conventions", "Versions", "Errors" and "Endpoints" sections apply
+to all three. The "v1.0" section is unchanged from the v1.0 spec. The "v2.0" section says what v2.0
+changes and adds, and the "v3.0" section what v3.0 changes.
 
 The implementation is `relay/` (a Cloudflare Worker with one SQLite-backed Durable Object per
 Game, and in v2.0 three singleton Durable Objects: `Heartbeat`, `Matchmaker` and `PublicLog`). The
@@ -99,7 +102,7 @@ Every error has one shape:
 | 400 | `bad_request` | The body, query or path is malformed. v3: any query string, and a body `v` of a served major other than 3, appends excepted (see "Versions in v3"). |
 | 400 | `unsupported_version` | The Relay doesn't serve this major. Under `/v1/` and `/v2/`, also a body `v` that disagrees with the path. Adds `majors`. |
 | 400 | `unsupported_time_control` | v2: a `timeControl` whose `kind` the Relay doesn't play (`live`, or any unknown kind). |
-| 401 | `bad_seat_secret` | No bearer seat secret, or it belongs to neither Seat of this Game. On `GET` and `DELETE /v2/match`, a missing or malformed bearer. |
+| 401 | `bad_seat_secret` | No bearer seat secret, or it belongs to neither Seat of this Game. On `GET` and `DELETE /v2/match`, (v2.1) `POST /v2/match/switch` and (v3) `POST /v3/match/switch`, a missing or malformed bearer. |
 | 401 | `bad_live_ticket` | v3: a live ticket that is forged, expired, already used or made under a replaced key. |
 | 403 | `not_your_turn` | The ply parity says the other side moves (or claims, or offers a draw, or answers a rematch). |
 | 404 | `not_found` | No such endpoint, or (v2) no such sealed log day. |
@@ -122,7 +125,8 @@ Every error has one shape:
 | 409 | `game_not_over` | A `rematchOffer` on an open log, or (v2) a `timeResult` on a log open before its Deadline. |
 | 409 | `log_full` | The Game already holds 2,000 entries (only `move`, `drawOffer` and `drawDecline`). |
 | 409 | `time_up` | v2: the side to move's Deadline has passed, so the Game is lost on time. Adds `deadline` and `side` (the side that ran out). |
-| 409 | `ticket_matched` | v2: cancel came too late, the Ticket is already matched. Adds, inside `error`, the matched answer's `status`, `gameId`, `side`, `timeControl`, `startedAt` and `serverTime`, and from v3 its `v`. |
+| 409 | `ticket_matched` | v2: cancel (or, v2.1, a switch) came too late, the Ticket is already matched. Adds, inside `error`, the matched answer's `status`, `gameId`, `side`, `timeControl`, `startedAt` and `serverTime`, and from v3 its `v`. |
+| 409 | `no_ticket_waiting` | v2.1: a switch (`POST /v2/match/switch`, or `POST /v3/match/switch` in v3) named a Time Control at which no Ticket opened before the caller's waits. The caller's Ticket keeps waiting at its own Time Control, unchanged. |
 | 409 | `contact_already_offered` | v2: this Seat has already sent its `contactOffer` in this Game. |
 | 413 | `body_too_large` | The request body is over 4,096 bytes. |
 | 426 | `upgrade_required` | The request came over plain HTTP (use HTTPS), or the live endpoint needs a WebSocket upgrade. Sends `Upgrade`. |
@@ -155,6 +159,7 @@ A v2 request never gets `claim_too_early`: v2 has no `claim` kind.
 | `POST /v2/match` | none, rate-limited | Find an opponent: open a Ticket, or read it again. |
 | `GET /v2/match` | the Ticket's seat secret | The Ticket's state. |
 | `DELETE /v2/match` | the Ticket's seat secret | Cancel a waiting Ticket. |
+| `POST /v2/match/switch` | the Ticket's seat secret | v2.1: pair a waiting Ticket with an older Ticket waiting at another Time Control. |
 | `PUT /v2/contact-invites/{id}` | none, rate-limited | Open a Contact Invite at a derived id. |
 | `GET /v2/contact-invites/{id}` | none | Read an open Contact Invite. |
 | `POST /v2/contact-invites/{id}/redeem` | none | Take the other Seat of a Contact Invite. |
@@ -171,11 +176,12 @@ A v2 request never gets `claim_too_early`: v2 has no `claim` kind.
 { "status": "ok", "protocol": "3.0", "majors": [1, 2, 3], "commit": "9f2c1e0…" }
 ```
 
-`majors` lists every major the Relay serves [E9, C7]. Until the Relay that serves v3 is deployed,
-it answers `"protocol": "2.0"` and `"majors": [1, 2]`. `protocol` is the highest version it serves,
-and is never older than a route it serves: a Relay that serves a v3.1 route answers `"3.1"`.
-`commit` is the deployed git commit, from the `RELAY_COMMIT` variable, or `"unknown"` when it is
-unset. A 0.6.x phone ignores the keys it doesn't know.
+`majors` lists every major the Relay serves [E9, C7]. Until the Relay that serves v3 is deployed, it
+answers `"majors": [1, 2]`, with `"protocol": "2.0"`, or `"2.1"` once it serves
+`POST /v2/match/switch`. `protocol` is the highest version it serves, and is never older than a
+route it serves: a Relay that serves a v3.1 route answers `"3.1"`. `commit` is the deployed git
+commit, from the `RELAY_COMMIT` variable, or `"unknown"` when it is unset. A 0.6.x phone ignores the
+keys it doesn't know.
 
 ### `GET /`: the public page
 
@@ -530,7 +536,8 @@ rules. The differences:
 - A `move` with `end: true` carries `result`, and a v2 read carries `ended` (see "The end of a
   Game").
 - A new kind, `contactOffer`, and Contact Invites (see "Contacts").
-- Find an opponent: `/v2/match` and the Matchmaker (see "Find an opponent").
+- Find an opponent: `/v2/match` and the Matchmaker (see "Find an opponent"). v2.1 adds
+  `waitingTimeControls` and `POST /v2/match/switch` (see "Switching Time Control (v2.1)").
 - Every v2 Game with at least one Move enters the Public Log when it ends (ADR 0005, see "The Public
   Log"). v1 Games never do [PV5].
 
@@ -827,6 +834,16 @@ Answers, both `200`:
 { "status": "waiting", "ticketExpiresAt": 1790604800000 }
 ```
 
+From v2.1 a waiting answer may also carry `waitingTimeControls` (see "Switching Time Control
+(v2.1)"):
+
+```json
+{
+  "status": "waiting", "ticketExpiresAt": 1790604800000,
+  "waitingTimeControls": [{ "kind": "correspondence", "days": 1 }, { "kind": "correspondence", "days": 7 }]
+}
+```
+
 ```json
 {
   "status": "matched", "gameId": "5f0c…", "side": "black",
@@ -869,6 +886,116 @@ Cancelling and pairing are serialised by the Matchmaker, so exactly one wins:
   secret may open a new Ticket.
 - One Ticket per seat-secret hash. The Relay can't tell that two Tickets come from one phone. A phone
   holds at most one Ticket, and a waiting Ticket counts toward its 5 Games [E7].
+- From v2.1 a waiting Ticket may also be paired by a switch (below): a Ticket that arrived later
+  joins the oldest Ticket waiting at the Time Control it names.
+
+#### Switching Time Control (v2.1)
+
+Tickets wait apart by Time Control, so in a small pool two players waiting at 1 and 7 days never
+meet. v2.1 tells the player who arrives where a Ticket already waits, and lets them switch there.
+Only the arriving player is offered a switch. The Ticket that was waiting first gets exactly the
+Time Control it asked for, and its phone is never told or asked anything: the Relay lists, and lets
+a switch join, only Tickets opened before the caller's. A 2.0 phone that waits is therefore paired
+by a switch exactly as by a new Ticket, and reads the same `matched` answer with its own Time
+Control.
+
+**`waitingTimeControls`.** A `waiting` answer of `POST` and `GET /v2/match` carries
+`waitingTimeControls` when a Ticket opened before the caller's waits at another Time Control:
+
+- Each element is a Time Control in canonical form, at most once, in offer order (below). A client
+  that offers a switch offers the first element first.
+- It counts only Tickets opened before the caller's (first in, first out, as in "Pairing"). So the
+  phone that arrives sees the Tickets already waiting, on its `POST` answer and on every `GET` while
+  it waits, and a phone that was waiting first is never told of a later Ticket.
+- It never counts the caller's own Ticket, and never lists the caller's own Time Control: a Ticket
+  waiting there would already have been paired.
+- When there is nothing to list the key is absent, so the answer is byte for byte the 2.0 answer. It
+  is never an empty list.
+- It is a reading at the moment of the answer. A Ticket listed may be paired, cancelled or expire
+  before the phone acts on it; a switch then gets `409 no_ticket_waiting`.
+- A `matched` answer, `409 ticket_matched` and every other answer are unchanged.
+- A 2.0 client ignores the key, as it ignores every key it does not know (see "Versions").
+
+**Offer order.** The Relay orders `waitingTimeControls` for the caller's Ticket, whose Time Control
+has `days` = *own*: the longest wait first, then the nearest `days` when two have waited a similar
+time (owner, 2026-12-08). For each Time Control listed, let *opened* be when its oldest waiting
+Ticket was opened (counting only Tickets opened before the caller's, as above), and let
+SIMILAR_WAIT_MS = 3,600,000 (1 hour).
+
+1. Sort the Time Controls by *opened*, oldest first; equal *opened* by (|`days` − *own*|, `days`).
+2. Cut that list into groups, in order: a group starts at the first Time Control not yet in a group
+   and takes every following one whose *opened* is at most SIMILAR_WAIT_MS after the group's first
+   *opened*. The next Time Control, if any, starts the next group.
+3. Within each group, order by |`days` − *own*|, smallest first, then by `days`, shortest first. The
+   groups keep their order.
+
+Each group is measured from its own first Time Control, never from a neighbour, so "within an hour"
+never chains: three Time Controls opened at 0, 50 and 100 minutes form the groups {0, 50} and {100}.
+Example: a caller at 7 days, with Tickets waiting at 1 day (opened at 0) and at 3 days (opened 59
+minutes later), gets 3 days first: a similar wait, and 3 is nearer 7. Had the 3-day Ticket been
+opened 61 minutes later, 1 day would come first: it has waited longest. With the correspondence Time
+Controls of v2 (1, 3, 7) two listed Time Controls are never equally near the caller's, so the last
+key (`days`) only makes the rule total.
+
+Privacy: `waitingTimeControls` names the Time Controls at which a Ticket opened before the caller's
+waits, and its order says which of them waited longest when the waits differ by more than an hour.
+It holds no Ticket, seat-secret hash, time, count or address. (A second Ticket at a Time Control
+pairs at once, so at most one Ticket waits at each.) Over several answers a caller learns more:
+
+- A caller who reads its Ticket again with `GET /v2/match` sees an entry vanish when the older
+  Ticket at that Time Control is paired, cancelled or expires, so it learns when that happened.
+- A caller who opens, reads and cancels Tickets again and again sees an entry appear in the first
+  list after that Ticket was opened, so it learns when that wait began, to within the limit on
+  opening Tickets. With the above, it learns how long the wait lasted.
+- Anyone can do this: a Ticket opened only to read the list is paired only if someone arrives at its
+  Time Control before it is cancelled.
+
+**`POST /v2/match/switch`.** With `Authorization: Bearer <seatSecret>`, the secret of the caller's
+waiting Ticket:
+
+```json
+{ "v": "2.1", "timeControl": { "kind": "correspondence", "days": 7 } }
+```
+
+- `v` is any minor of major 2 (`"2.0"` is accepted too), as in every v2 body. It is not stored: the
+  Ticket keeps the `v` it was opened with.
+- `timeControl` is the Time Control to switch to, read as in `POST /v2/match`.
+- Not rate-limited: like `GET` and `DELETE /v2/match`, it needs the secret of a Ticket, which
+  carries 256 bits, and opening a Ticket is rate-limited.
+
+The Matchmaker serialises it with every other Ticket request, so of two switches toward one waiting
+Ticket exactly one pairs with it, and of a switch and a cancel, or a switch and a new Ticket,
+exactly one takes it. The order of checks:
+
+1. The bearer: `401 bad_seat_secret` when it is missing or isn't 43 base64url characters.
+2. The body's size: `413 body_too_large`; a body that isn't a JSON object: `400 bad_request`.
+3. `v`: `400 bad_request`, `400 unsupported_version`.
+4. `timeControl`: `400 bad_request`, `400 unsupported_time_control`.
+5. No Ticket for this secret (never opened, expired or cancelled): `404 ticket_not_found`.
+6. The Ticket is already matched (paired before the switch arrived, or by an earlier switch whose
+   answer was lost): `409 ticket_matched`, with the matched answer's fields inside `error`, as for
+   `DELETE /v2/match`. The phone turns the Ticket into the Game; its `timeControl` says which Time
+   Control the Game has.
+7. No Ticket opened before the caller's waits at `timeControl` (none waits there, the one there
+   arrived later, or it is the caller's own Time Control): `409 no_ticket_waiting` ("That player was
+   just matched"). Nothing changes: the Ticket keeps waiting at its own Time Control, with the same
+   `ticketExpiresAt`.
+8. Otherwise the Ticket takes `timeControl` and pairs with the oldest Ticket waiting there, first in
+   first out as in "Pairing" (in practice the only one: a second Ticket at one Time Control pairs at
+   once). The answer is `200` and the `matched` answer of `POST /v2/match`, with the new
+   `timeControl`. The other Ticket's next read gets the same Game, with the Time Control it asked
+   for.
+
+The Game is made as every paired Game is (see "Pairing"): sides at random, `startedAt` now, no
+invite, and pinned as "Pairing" says. A switch opens no Ticket, so it adds nothing to the
+Matchmaker's daily count of Tickets.
+
+`vectors/match-v2.1.json` holds the answers and refusals above as cases a client and the Relay can
+replay.
+
+v3.0 carries the switch as `POST /v3/match/switch` (bearer, body `v` and `timeControl`), answering
+as here with v3's `v` (see "Request shapes (v3)"). `waitingTimeControls` comes on the waiting answers
+of `POST` and `GET /v3/match`, as here.
 
 ### Contacts
 
@@ -1271,10 +1398,12 @@ failure never fails a request. Workers observability stays off [H8].
 - Route names: `health`, `page`, `games_create`, `invite_redeem`, `game_join`, `invite_cancel`,
   `events_read`, `events_append`, `sync`, `live`, `match_open`, `match_read`, `match_cancel`,
   `contact_invite_open`, `contact_invite_read`, `contact_invite_redeem`, `contact_invite_cancel`,
-  `log_index`, `log_day`, `log_entry`, and `unknown` for a path that matches no route.
+  `log_index`, `log_day`, `log_entry`, (v2.1) `match_switch`, and `unknown` for a path that matches
+  no route.
 - One data point per event, `blobs = [event]`, `doubles = [1]`, `indexes = [event]`:
   `game_created`, `invite_redeemed`, `match_waiting`, `match_paired`, `game_ended:<reason>` (the
-  `ended.reason`), `log_day_sealed`.
+  `ended.reason`), `log_day_sealed`, and (v2.1) `match_switched` for a pairing made by a switch,
+  written with its `match_paired`.
 - No address, Seat, seat secret, Game id, Ticket or contact id is ever written.
 - No endpoint or page reads Analytics Engine; its data and timestamps stay with the operator.
 
@@ -1318,7 +1447,7 @@ v1's list holds, with these changes:
 
 ## v3.0
 
-v3.0 is v2.0 with new request shapes. No request path or query string carries a Game id, an Invite
+v3.0 is v2.1 with new request shapes. No request path or query string carries a Game id, an Invite
 Code, a join token, a Contact Invite id, a Log Day, an Entry Hash, a Log code, a seat secret, or
 anything derived from one. Every v3 path is one of the fixed strings in the table below. The ids
 travel in the JSON body. The live socket carries a one-use ticket instead of any id.
@@ -1340,11 +1469,13 @@ and can read the whole request, body and headers included, in transit.
 
 These hold for v3.0 as v2.0 states them: the entry and its kinds, `seq` and `ply`, appending and
 idempotent re-append, draw offers, rematches, Time Control, losing on time and the Outage Grace,
-`ended`, Contacts and Forgetting, Find an opponent (except the pin of a pairing), the Public Log's
-entries, day records, Merkle roots and Fingerprints, the rate limits and the retention rules. The
-v2 errors hold too, with the additions this section names (`bad_live_ticket`, the `v` rules and
-the query string). Where a v2 rule names a v2 path, the v3 request in the table below takes its
-place.
+`ended`, Contacts and Forgetting, Find an opponent with v2.1's Switching Time Control (except the
+pin of a pairing), the Public Log's entries, day records, Merkle roots and Fingerprints, the rate
+limits and the retention rules. So a `waiting` answer of `POST` and `GET /v3/match` carries
+`waitingTimeControls` as in v2.1, in the same offer order, and without the key when there is nothing
+to list; `POST /v3/match/switch` takes the place of `POST /v2/match/switch`. The v2 errors hold
+too, with the additions this section names (`bad_live_ticket`, the `v` rules and the query string).
+Where a v2 rule names a v2 path, the v3 request in the table below takes its place.
 
 ### Request shapes (v3)
 
@@ -1366,6 +1497,7 @@ Game's pin (see "Versions in v3"). A `GET` has no body.
 | `POST /v3/match` | none, rate-limited | `timeControl`, `seatSecret` | `POST /v2/match` |
 | `GET /v3/match` | the Ticket's seat (bearer) | none | `GET /v2/match` |
 | `POST /v3/match/cancel` | the Ticket's seat (bearer) | none | `DELETE /v2/match` |
+| `POST /v3/match/switch` | the Ticket's seat (bearer) | `timeControl` | `POST /v2/match/switch` |
 | `POST /v3/contact-invites/open` | none, rate-limited | `contactInviteId`, `side`, `timeControl`, `seatSecret` | `PUT /v2/contact-invites/{id}` |
 | `POST /v3/contact-invites/read` | none | `contactInviteId` | `GET /v2/contact-invites/{id}` |
 | `POST /v3/contact-invites/redeem` | none | `contactInviteId`, `seatSecret` | `POST /v2/contact-invites/{id}/redeem` |
@@ -1406,10 +1538,16 @@ moved:
   `404 invite_not_found`. It is not rate-limited.
 - `POST /v3/match/cancel` and `POST /v3/invites/cancel` answer as the v2 `DELETE` they replace,
   `409 ticket_matched` and `409 invite_redeemed` included.
+- `POST /v3/match/switch` answers as `POST /v2/match/switch` ("Switching Time Control (v2.1)"):
+  `200` with the `matched` answer and the new `timeControl`, `409 ticket_matched`,
+  `409 no_ticket_waiting` (the Ticket keeps waiting, unchanged) and `404 ticket_not_found`. Its
+  `matched` answer and the fields inside its `409 ticket_matched` carry `v`, the Game's pin. The Game
+  a switch makes gets the default pin, as every v3 pairing does ("Versions in v3"), not the `v` of
+  either Ticket. It is not rate-limited.
 - Every answer that hands a client a Game says the Game's pin in `v`: create, redeem, join, Contact
   Invite open and redeem (as in v2), and, new in v3, the `matched` answer of `POST` and
-  `GET /v3/match` and the fields inside a `409 ticket_matched`. The Matchmaker gives `/v2/match` the
-  same answer: a v2 client ignores a field it does not know.
+  `GET /v3/match` and `POST /v3/match/switch`, and the fields inside a `409 ticket_matched`. The
+  Matchmaker gives `/v2/match` the same answer: a v2 client ignores a field it does not know.
 - A path that matches no v3 path gets `404 not_found`, and a v3 path with a method it doesn't take
   gets `405 method_not_allowed`, as in v2.
 - **No query string.** A `/v3/` request with a query string, even an empty one (`?`), gets
@@ -1470,6 +1608,12 @@ A `/v3/` request is checked in this order. The first check that fails gives the 
 12. The Game's Durable Object, in v2's order: `404 game_not_found`, `401 bad_seat_secret`, then the
     checks of the request (`409 game_not_started`, `409 version_mismatch`, `409 time_up`, …).
 
+`POST /v3/match/switch` takes steps 1 to 3 and 6 to 8, then its `timeControl` at step 10
+(`400 bad_request`, `400 unsupported_time_control`), then the bearer at step 11
+(`401 bad_seat_secret` when it is missing or isn't 43 base64url characters), then the Matchmaker in
+place of the Game: `404 ticket_not_found`, `409 ticket_matched`, `409 no_ticket_waiting`, in the
+order of "Switching Time Control (v2.1)".
+
 This is not v2's order, because in v2 some ids were checked as part of the path. The differences,
 each of which changes which error a malformed request gets:
 
@@ -1481,6 +1625,8 @@ each of which changes which error a malformed request gets:
 - v2's documented append order [PV16] puts `game_not_started` before `v` and the body's format. In
   v3 the Worker reads `v` and the body before it asks the Game, so a malformed append on a Game
   nobody has joined gets `400` in v3. Steps 4 and 5 of that order, inside the Game, are kept.
+- v2.1's switch reads the bearer before the body. A switch with no bearer and a malformed
+  `timeControl` gets `401` in v2.1 and `400` in v3.
 
 A request that is well formed gets the same answer in v2 and v3. `/v1/` and `/v2/` requests keep
 their own order unchanged.
@@ -1738,15 +1884,15 @@ The rules that join the two:
   `400 bad_request`. These are the only `v` errors of a v3 body.
 - **Every answer that hands a client a Game says its pin** in `v`: create, redeem, join, Contact
   Invite open and redeem, each `/v3/sync` result's `game`, the `matched` answer of `POST` and
-  `GET /v3/match`, and the fields inside a `409 ticket_matched`.
+  `GET /v3/match` and `POST /v3/match/switch`, and the fields inside a `409 ticket_matched`.
 - A redeem, join or Contact Invite redeem through `/v3/` takes the Seat of a Game of any pin and
   answers with the Game's `v`.
 - **Find an opponent pairs across request majors.** A Ticket opened through `/v3/` and one opened
   through `/v2/` on the same Time Control are paired, and the Game gets the default pin, `"2.0"`
   while major 2 is served, so both phones can play it. (v2.0 pinned a Game to the older Ticket's
-  `v` [PV23]; a Ticket's `v` is now a request major, not a pin.) `GET /v3/match` and
-  `POST /v3/match/cancel` find a Ticket opened through `/v2/` too, since a Ticket is found by its
-  seat secret.
+  `v` [PV23]; a Ticket's `v` is now a request major, not a pin.) A pairing made by a switch gets
+  the default pin too. `GET /v3/match`, `POST /v3/match/cancel` and `POST /v3/match/switch` find a
+  Ticket opened through `/v2/` too, since a Ticket is found by its seat secret.
 - Under `/v1/` and `/v2/` the requests, their answers and their errors are unchanged, with two
   additions a v2 client ignores: the `v` in a `matched` answer, and the pin of a pairing (above). A
   request acts only on a Game whose pin is its own major, and any other Game gets
@@ -1891,9 +2037,10 @@ carries polling only (see "The live socket (v3)").
 
 As v2's, with `major` `"v3"` for v3 requests. The v3 requests use v2's route names (`games_create`,
 `invite_redeem`, `game_join`, `invite_cancel`, `sync`, `events_append`, `live`, `match_open`,
-`match_read`, `match_cancel`, `contact_invite_open`, `contact_invite_read`,
+`match_read`, `match_cancel`, `match_switch`, `contact_invite_open`, `contact_invite_read`,
 `contact_invite_redeem`, `contact_invite_cancel`, `log_index`, `log_day`, `log_entry`), and two new
-ones: `live_ticket` and `find`. v3 has no `events_read`. The daily `seat_major` data points
+ones: `live_ticket` and `find`. v3 has no `events_read`. The event `match_switched` holds as in
+v2.1, for a pairing made by a switch through either major. The daily `seat_major` data points
 (`doubles = [s1, s2, s3]`, "Retiring a major") are what the retirement rule reads, weighted by
 `_sample_interval`.
 
@@ -1914,5 +2061,8 @@ v2's list holds, with these changes:
   after `4001` without the player, one new ticket at once after a refused open and then a backoff
   from 5 to 60 seconds with polling, and no comparison of `expiresAt` with the phone's clock.
 - Check one Game in the Public Log with `POST /v3/log/entry`, never with a whole-day read.
+- Offer a switch of Time Control only from `waitingTimeControls`, the first element first, and send
+  it through `POST /v3/match/switch`. On `409 no_ticket_waiting`, keep waiting at the Ticket's own
+  Time Control.
 - Never put an id in a path, a query string or the path or query of a link. A client's tests check
   every request it sends against `vectors/requests-v3.json`.

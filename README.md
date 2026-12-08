@@ -40,7 +40,9 @@ To play while you watch, run `bin/chessfax.js play 1`. It holds the live socket,
 and reads Moves and the words `draw`, `accept`, `decline` and `resign` from your keyboard. When the
 socket cannot open, it reads the Game by polling instead.
 
-Run `bin/chessfax.js` with no command for every command: `find` and `cancel-find` (Find an opponent),
+Run `bin/chessfax.js` with no command for every command: `find`, `switch-find` and `cancel-find`
+(Find an opponent; `find` says when someone has waited longer at another Time Control, and
+`switch-find --days N` joins them through `POST /v3/match/switch`),
 `cancel` (an unredeemed Invite Code), `games`, `offer-draw`, `accept-draw`, `decline-draw`, `resign`,
 and `log` (check a finished Game in the Public Log).
 
@@ -221,6 +223,8 @@ them:
   returned.
 - **Pins.** `gameV` may be `"2.0"` or `"3.0"`, and a `"3.0"` Game is played as a `"2.0"` one.
   `version_mismatch` arises only on an append. The Matchmaker always pins `"2.0"`.
+- **Offer order.** `waitingTimeControls` lists each other Time Control once, by its oldest older
+  Ticket, with no hour grouping and no "nearest days first". Tickets never expire.
 - **Rate limits.** No `429` and no `Retry-After`.
 - **The byte limit.** It counts the bytes it reads. It does not read `Content-Length` first.
 - **The transport.** No HTTPS and no `426 upgrade_required`, no `PrivateToken`, no `4004` close.

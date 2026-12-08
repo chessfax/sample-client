@@ -17,6 +17,7 @@ const HELP = `Usage: chessfax [--relay URL] [--seats FILE] <command>
   redeem <CODE>                Take the other Seat of a Game with an Invite Code.
   cancel <GAME>                Cancel your Invite Code before anyone redeems it.
   find [--days N] [--no-wait]  Find an opponent on the same Time Control.
+  switch-find --days N         Switch the waiting Ticket to a Time Control where someone waited longer.
   cancel-find                  Stop looking for an opponent.
   games                        Your Games and their state.
   show <GAME>                  The board, the Moves and whose turn it is.
@@ -71,6 +72,7 @@ async function main(argv) {
     case "redeem": need(1, "redeem <CODE>"); return commands.redeem(ctx, { code: args[0] });
     case "cancel": need(1, "cancel <GAME>"); return commands.cancelInvite(ctx, { name: args[0] });
     case "find": return commands.find(ctx, { days, wait: !values["no-wait"] });
+    case "switch-find": return commands.switchFind(ctx, { days });
     case "cancel-find": return commands.cancelFind(ctx);
     case "games": return commands.games(ctx);
     case "show": need(1, "show <GAME>"); return commands.show(ctx, { name: args[0] });

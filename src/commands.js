@@ -128,7 +128,11 @@ export async function find(ctx, { days = 3, wait = true }) {
   });
   const relay = ctx.relayFor(ticket.relay);
   let answer = await relay.openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
-  if (answer.status === "waiting") ctx.out("Waiting for an opponent on the same Time Control…");
+  if (answer.status === "waiting") {
+    ctx.out("Waiting for an opponent on the same Time Control…");
+    const others = answer.waitingTimeControls ?? [];
+    if (others.length) ctx.out(`Someone has waited longer at ${others.map((t) => daysText(t.days)).join(", ")}. To play there: switch-find --days ${others[0].days}`);
+  }
   while (answer.status === "waiting" && wait) {
     await new Promise((resolve) => setTimeout(resolve, ctx.matchPollMs ?? MATCH_POLL_MS));
     answer = await relay.readTicket({ seatSecret: ticket.seatSecret });
@@ -149,6 +153,35 @@ async function takeMatch(ctx, ticket, matched) {
   ctx.out(`Matched. Game ${game.name}: you play ${game.side}.`);
   return game;
 }
+
+/**
+ * Switches the waiting Ticket to [days], where an older Ticket waits ("Switching Time Control"): the
+ * Game is the older Ticket's Time Control. When that player was matched first, the Ticket keeps waiting.
+ */
+export async function switchFind(ctx, { days }) {
+  const { ticket } = loadSeats(ctx.seatsPath);
+  if (!ticket) {
+    ctx.out("No Find an opponent in progress.");
+    return null;
+  }
+  try {
+    return takeMatch(ctx, ticket, await ctx.relayFor(ticket.relay).switchTicket({ seatSecret: ticket.seatSecret, timeControl: timeControlOf(days) }));
+  } catch (error) {
+    if (error.code === "ticket_matched") return takeMatch(ctx, ticket, error.fields);
+    if (error.code === "no_ticket_waiting") {
+      ctx.out(`That player was just matched. Still waiting at ${daysText(ticket.timeControl.days)}.`);
+      return null;
+    }
+    if (error.code !== "ticket_not_found") throw error;
+  }
+  await updateSeats(ctx.seatsPath, (seats) => {
+    if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
+  });
+  ctx.out("The Ticket expired. Run find again.");
+  return null;
+}
+
+const daysText = (days) => (days === 1 ? "1 day" : `${days} days`);
 
 /** Cancels the waiting Ticket, or takes the Game when the Matchmaker paired it first. */
 export async function cancelFind(ctx) {
