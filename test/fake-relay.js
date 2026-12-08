@@ -563,6 +563,8 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       game.ended = { reason: "time", side: plies % 2 === 0 ? "white" : "black" };
       game.openDrawBy = null;
     },
+    /** Deletes a Game, as the Relay does 30 days after its latest entry: every later read says `game_not_found`. */
+    deleteGame: (gameId) => games.delete(gameId),
     /** Makes every live ticket fail to open, as a replaced ticket key does. */
     forgetTickets: () => liveTickets.clear(),
     close: () => new Promise((resolve) => {

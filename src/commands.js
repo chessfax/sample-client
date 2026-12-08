@@ -218,6 +218,7 @@ async function readGames(ctx, games) {
         const state = result.ok ? readSafely(result.game) : { error: result.error };
         states.set(group[j], state);
         if (state.entries) await takeContactKey(ctx, group[j], state);
+        else if (result.error?.code === "game_not_found") await dropContactKeys(ctx, group[j]);
       }
     }
   }
@@ -459,8 +460,30 @@ async function takeContactKey(ctx, game, state) {
   const { patch, secret } = onRead(game, theirOffer(state.entries, state.side));
   if (Object.keys(patch).length > 0 || secret !== null) await saveContactFields(ctx, game, patch, secret);
   if (state.entries.some((e) => e.kind === "contactOffer" && typeof e.contactKey === "string")) {
-    await ctx.relayFor(game.relay).sync([{ ...seatOf(game), since: state.latestSeq }]);
+    try {
+      await ctx.relayFor(game.relay).sync([{ ...seatOf(game), since: state.latestSeq }]);
+    } catch {
+      // The command is not about this. The next read sends it again.
+    }
   }
+}
+
+/** The Game is gone from the Relay (protocol.md "Expiry (v3.2)"): its offer lapses, with this Seat's private key and any saved key deleted. */
+async function dropContactKeys(ctx, game) {
+  if (game.contactOffer === undefined && game.theirKey === undefined) return;
+  await saveContactFields(ctx, game, { contactSettled: true, contactOffer: undefined, theirKey: undefined });
+}
+
+/** This Seat's key pair for the Game's offer: the one saved, or a new one saved now. Decided under the Seats lock, so two runs share one. */
+async function keepOfferKey(ctx, game) {
+  game.contactOffer = await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = seats.games.find((g) => g.gameId === game.gameId && g.relay === game.relay);
+    if (!saved) throw new Error(`Game ${game.name} is no longer in the Seats file`);
+    if (saved.contactSettled) throw new Error(`Game ${game.name} can make no Contact: its Contact offers are over`);
+    saved.contactOffer ??= makeKeyPair();
+    return saved.contactOffer;
+  });
+  return game.contactOffer;
 }
 
 /**
@@ -468,16 +491,17 @@ async function takeContactKey(ctx, game, state) {
  * so a retry sends the same key. An older Relay answers 400: the key pair is deleted and no offer was sent.
  */
 export async function offerContact(ctx, { name }) {
+  const named = findGame(loadSeats(ctx.seatsPath), name);
+  if (named.fromContact) throw new Error(`Game ${name} started from a Contact Invite: you already hold that Contact`);
+  const state = await readOne(ctx, named);
   const game = findGame(loadSeats(ctx.seatsPath), name);
-  if (game.fromContact) throw new Error(`Game ${name} started from a Contact Invite: you already hold that Contact`);
-  const state = await readOne(ctx, game);
   if (game.contactSettled) throw new Error(`Game ${name} can make no Contact: its Contact offers are over`);
   const sent = state.entries.some((e) => e.kind === "contactOffer" && e.side === state.side);
   if (sent && !game.contactOffer) throw new Error(`Game ${name}: an earlier offer was lost, so this Game makes no Contact`);
   if (state.status === "waiting") throw new Error("nobody has taken the other Seat yet");
-  if (!game.contactOffer) await saveContactFields(ctx, game, { contactOffer: makeKeyPair() });
+  const own = await keepOfferKey(ctx, game);
   if (!sent) {
-    const entry = contactOfferEntry(state, game.contactOffer.contactKey);
+    const entry = contactOfferEntry(state, own.contactKey);
     try {
       await appendEntry(ctx, game, entry);
     } catch (error) {
@@ -487,6 +511,13 @@ export async function offerContact(ctx, { name }) {
         throw new Error("This Relay takes no Contact keys (it serves protocol 3.1 or older). No offer was sent.");
       }
       if (error.code !== "contact_already_offered") throw error;
+      const again = await readOne(ctx, game);
+      if (game.contactSettled) return null;
+      const stored = again.entries.find((e) => e.kind === "contactOffer" && e.side === again.side);
+      if (stored?.contactKey !== own.contactKey) {
+        await saveContactFields(ctx, game, { contactSettled: true, contactOffer: undefined, theirKey: undefined });
+        throw new Error(`Game ${name}: an earlier offer was lost, so this Game makes no Contact`);
+      }
     }
   }
   if (game.theirKey === undefined) {

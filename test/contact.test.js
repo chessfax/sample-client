@@ -69,3 +69,11 @@ test("a key that fails the check ends the Game's Contact and deletes the private
   assert.equal(both.patch.contactOffer, undefined);
   assert.equal(onRead({ contactSettled: true }, theirOffer(offerEntry({ contactKey: theirs.contactKey }), "white")).secret, null);
 });
+
+test("a saved key survives a read that shows the other offer forgotten or without a key", () => {
+  const theirs = makeKeyPair();
+  for (const extra of [{ contactForgotten: true }, { contact: "x".repeat(43) }]) {
+    const read = theirOffer([{ kind: "contactOffer", side: "black", ...extra }], "white");
+    assert.deepEqual(onRead({ theirKey: theirs.contactKey }, read), { patch: {}, secret: null });
+  }
+});

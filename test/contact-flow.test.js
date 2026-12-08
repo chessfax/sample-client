@@ -26,11 +26,12 @@ before(async () => {
 });
 after(() => relay.close());
 
-function client(name) {
+function client(name, fetchImpl = fetch) {
   const lines = [];
   const ctx = commands.context({
     seatsPath: join(dir, name, "seats.json"),
     relay: relay.base,
+    fetchImpl,
     out: (line) => {
       lines.push(line);
       printed.push(line);
@@ -93,6 +94,92 @@ test("the order of the offers does not matter: the second Seat to offer holds th
   await commands.offerContact(a.ctx, { name: "1" });
   await commands.contacts(b.ctx);
   assert.equal(a.seats().contacts[0].secret, b.seats().contacts[0].secret);
+});
+
+test("a saved key survives the Relay forgetting it: Q reads after P's reads, then offers, and both make one Contact", async () => {
+  const p = client("pia");
+  const q = client("quin");
+  await startedGame(p, q);
+  await commands.offerContact(p.ctx, { name: "1" });
+  await commands.contacts(q.ctx);
+  assert.equal(q.seats().games[0].theirKey.length, 87);
+
+  await commands.games(p.ctx);
+  await commands.games(p.ctx);
+  const { seatSecret, gameId } = p.seats().games[0];
+  const read = await relayClient(relay.base).sync([{ gameId, seatSecret, since: 0 }]);
+  assert.equal(read.results[0].game.entries.find((e) => e.kind === "contactOffer").contactForgotten, true, "the Relay forgot P's key");
+
+  await commands.games(q.ctx);
+  const [game] = q.seats().games;
+  assert.equal(game.theirKey.length, 87, "the saved key survives a forgotten read");
+  assert.notEqual(game.contactSettled, true);
+
+  await commands.offerContact(q.ctx, { name: "1" });
+  assert.match(q.last(), /^Contact c1 made from Game 1/);
+  await commands.contacts(p.ctx);
+  assert.equal(p.seats().contacts[0].secret, q.seats().contacts[0].secret);
+});
+
+test("two offers at once from one phone keep one key pair: the Contact still derives the same secret", async () => {
+  const a = client("rhea");
+  const b = client("sam");
+  await startedGame(a, b);
+  await Promise.allSettled([commands.offerContact(a.ctx, { name: "1" }), commands.offerContact(a.ctx, { name: "1" })]);
+  await commands.offerContact(b.ctx, { name: "1" });
+  await commands.contacts(a.ctx);
+  assert.equal(a.seats().contacts.length, 1);
+  assert.equal(a.seats().contacts[0].secret, b.seats().contacts[0].secret);
+});
+
+test("a 409 contact_already_offered whose stored offer is not ours ends the exchange: no Contact, the key deleted", { skip: REAL !== undefined }, async () => {
+  const a = client("tess");
+  const b = client("uma");
+  await startedGame(a, b);
+  relay.refuseNext("POST /v3/events", 409, "contact_already_offered");
+  await assert.rejects(commands.offerContact(a.ctx, { name: "1" }), /earlier offer was lost/);
+  const [game] = a.seats().games;
+  assert.deepEqual([game.contactSettled, game.contactOffer, game.theirKey], [true, undefined, undefined]);
+  await assert.rejects(commands.offerContact(a.ctx, { name: "1" }), /Contact offers are over/);
+});
+
+test("the extra sync that says this phone holds the key does not fail the command: the next read retries it", async () => {
+  const lost = [];
+  const failing = async (url, options) => {
+    const body = typeof options?.body === "string" ? JSON.parse(options.body) : null;
+    if (String(url).endsWith("/v3/sync") && body?.games?.some((g) => g.since > 0)) {
+      lost.push(body);
+      return new Response(JSON.stringify({ error: { code: "unavailable", message: "unavailable" } }), { status: 503, headers: { "Content-Type": "application/json" } });
+    }
+    return fetch(url, options);
+  };
+  const a = client("vik");
+  const b = client("wren", failing);
+  await startedGame(a, b);
+  await commands.offerContact(a.ctx, { name: "1" });
+  await commands.contacts(b.ctx);
+  assert.ok(lost.length > 0, "the sync with since was tried and refused");
+  assert.equal(b.seats().games[0].theirKey.length, 87, "the key was saved and the command went on");
+  const tries = lost.length;
+  await commands.contacts(b.ctx);
+  assert.ok(lost.length > tries, "the next read tries it again");
+});
+
+test("a Game gone from the Relay drops its Contact keys: the private key and any saved key", { skip: REAL !== undefined }, async () => {
+  const a = client("xan");
+  const b = client("yui");
+  await startedGame(a, b);
+  await commands.offerContact(a.ctx, { name: "1" });
+  await commands.contacts(b.ctx);
+  assert.equal(b.seats().games[0].theirKey.length, 87);
+  assert.equal(a.seats().games[0].contactOffer.contactKey.length, 87);
+  relay.deleteGame(a.seats().games[0].gameId);
+  for (const c of [a, b]) {
+    await commands.games(c.ctx);
+    const [game] = c.seats().games;
+    assert.deepEqual([game.contactOffer, game.theirKey], [undefined, undefined]);
+    assert.equal(game.contactSettled, true);
+  }
 });
 
 test("a Contact Invite: opened at id(n), found by the other phone, redeemed only on its yes, and n moves on both", async () => {
@@ -188,7 +275,7 @@ test("an invite opened after a failed request keeps its seat secret; deleting th
 
 test("no command prints a contact secret, a private key or a seat secret", () => {
   const text = printed.join("\n");
-  for (const name of ["ada", "ben", "cleo", "dev", "eve", "finn", "gus", "hana", "ivy", "jon", "kai", "lena"]) {
+  for (const name of ["ada", "ben", "cleo", "dev", "eve", "finn", "gus", "hana", "ivy", "jon", "kai", "lena", "pia", "quin", "rhea", "sam", "tess", "uma", "vik", "wren", "xan", "yui"]) {
     let seats;
     try {
       seats = loadSeats(join(dir, name, "seats.json"));

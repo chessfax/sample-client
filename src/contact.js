@@ -121,10 +121,13 @@ export function theirOffer(entries, mySide) {
  * for a field to delete. `secret` is the new Contact's secret, when both keys are now held.
  *
  * The key is saved at once, whether or not this Seat has offered. A key that fails its check ends the
- * Game's Contact, and this Seat's own private key goes with it: no other key will come.
+ * Game's Contact, and this Seat's own private key goes with it: no other key will come. Once a key is
+ * saved, the Relay forgetting it (or never having had one to show) changes nothing: the saved key is all
+ * this Seat needs, so only a Game with no saved key ends on a read with no key.
  */
 export function onRead(game, seen) {
   if (game.contactSettled || seen === null) return { patch: {}, secret: null };
+  if (seen.key === undefined && game.theirKey !== undefined) return { patch: {}, secret: null };
   const ended = { contactSettled: true, contactOffer: undefined, theirKey: undefined };
   if (seen.key === undefined || !checkContactKey(seen.key, game.contactOffer?.contactKey)) return { patch: ended, secret: null };
   if (!game.contactOffer && game.theirKey === seen.key) return { patch: {}, secret: null };
