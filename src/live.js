@@ -71,6 +71,9 @@ async function openOnce({ relay, seat, WebSocketImpl, signal, pingMs, onPresence
     if (FATAL.has(error.code)) return { kind: "error", error };
     return { kind: "failed", reason: error.code ?? error.message };
   }
+  // Stopped while the ticket was asked for: an abort listener added now would never fire, and the
+  // socket would be held open for good.
+  if (signal?.aborted) return { kind: "failed", reason: "stopped" };
   return new Promise((resolve) => {
     const ws = new WebSocketImpl(liveUrl(relay.base), liveProtocols(ticket));
     let opened = false;

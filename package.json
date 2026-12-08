@@ -8,7 +8,7 @@
   "bin": { "chessfax": "bin/chessfax.js" },
   "engines": { "node": ">=22" },
   "scripts": {
-    "test": "node --test --test-timeout=30000 test/*.test.js",
+    "test": "node --test --test-timeout=30000 test/*.test.js && node --test --test-timeout=180000 test/slow/*.test.js",
     "protocol-check": "scripts/protocol-check.sh"
   }
 }

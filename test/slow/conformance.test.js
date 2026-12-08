@@ -3,17 +3,23 @@
 // exactly. Tag v3.0.0-rc.1 holds none of these files. Until the tag that holds them is in protocol/,
 // CHESSFAX_RULES_VECTORS names a vectors/ folder that holds them (chessfax/protocol PR 3); without
 // either, these tests are skipped.
+//
+// Perft is slow (about 19 s in all on a fast machine, twice that on a CI runner), so this file runs
+// alone, after the rest (`npm test`), with room for the whole file; each case keeps its own limit, so a
+// hang in one is still caught.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseFen, legalMoves, play, uciOf, sanOf, canonicalFen, digest, endOf, timeResult, replay } from "../src/rules.js";
+import { parseFen, legalMoves, play, uciOf, sanOf, canonicalFen, digest, endOf, timeResult, replay } from "../../src/rules.js";
 
-const copy = new URL("../protocol/vectors", import.meta.url).pathname;
+const copy = new URL("../../protocol/vectors", import.meta.url).pathname;
 const folder = existsSync(join(copy, "perft.json")) ? copy : process.env.CHESSFAX_RULES_VECTORS;
 const skip = folder ? false : "protocol/ holds no rules vectors; set CHESSFAX_RULES_VECTORS to a vectors/ folder that does";
 const cases = (name) => (folder ? JSON.parse(readFileSync(join(folder, name), "utf8")).cases : []);
+
+const PER_CASE_MS = 30_000;
 
 /** Perft, counting the last ply's Moves without playing them. */
 const perft = (pos, depth) =>
@@ -24,7 +30,7 @@ test("the rules vectors are found", { skip }, () => {
 });
 
 for (const c of cases("perft.json")) {
-  test(`perft.json: ${c.name}, to depth ${c.counts.length}`, { skip }, () => {
+  test(`perft.json: ${c.name}, to depth ${c.counts.length}`, { skip, timeout: PER_CASE_MS }, () => {
     const pos = parseFen(c.fen);
     c.counts.forEach((count, i) => assert.equal(perft(pos, i + 1), count, `depth ${i + 1}`));
   });

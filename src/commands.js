@@ -16,6 +16,7 @@ import {
 import { checkGameInLog } from "./log.js";
 import { follow } from "./live.js";
 import { boardText } from "./rules.js";
+import { isRefusal, refusalLine } from "./referee.js";
 
 const SYNC_BATCH = 5;
 const MATCH_POLL_MS = 5_000;
@@ -232,15 +233,21 @@ const TIME_RESULT_TRIES = 2;
 /**
  * Appends the `timeResult` of each Game the Relay closed by time that has none yet, then reads it
  * again. When the other Seat appended first (`game_closed`, `seq_conflict`), the read shows its
- * entry. Tries at most twice per Game.
+ * entry. Tries at most twice per Game. A timeResult the referee refuses is dropped for good: the Seats
+ * file remembers it (`timeResultRefused`), so no later read drafts it again and no read throws for it.
  */
 async function appendTimeResults(ctx, states) {
   for (const [game, first] of states) {
     let state = first;
-    for (let i = 0; i < TIME_RESULT_TRIES && isDue(state); i++) {
+    for (let i = 0; i < TIME_RESULT_TRIES && isDue(game, state); i++) {
+      const entry = timeResultEntry(state);
       try {
-        await appendEntry(ctx, game, timeResultEntry(state));
+        await appendEntry(ctx, game, entry);
       } catch (error) {
+        if (isRefusal(error)) {
+          await dropTimeResult(ctx, game, entry, error);
+          break;
+        }
         if (error.code !== "game_closed" && error.code !== "seq_conflict") throw error;
       }
       state = (await readGames(ctx, [game])).get(game);
@@ -250,7 +257,19 @@ async function appendTimeResults(ctx, states) {
   return states;
 }
 
-const isDue = (state) => !state.error && !state.outOfSync && !state.unsupported && needsTimeResult(state);
+async function dropTimeResult(ctx, game, entry, error) {
+  game.timeResultRefused = true;
+  await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = seats.games.find((g) => g.gameId === game.gameId && g.relay === game.relay);
+    if (saved) saved.timeResultRefused = true;
+  });
+  (ctx.notice ?? ctx.out)(refusalLine(entry, error));
+}
+
+const refusedTimeResult = (ctx, game) =>
+  game.timeResultRefused || Boolean(loadSeats(ctx.seatsPath).games.find((g) => g.gameId === game.gameId && g.relay === game.relay)?.timeResultRefused);
+
+const isDue = (game, state) => !game.timeResultRefused && !state.error && !state.outOfSync && !state.unsupported && needsTimeResult(state);
 
 function readSafely(game) {
   try {
@@ -320,7 +339,10 @@ const ACTIONS = {
   resign: resignEntry,
 };
 
-/** Appends one entry: a Move (SAN or UCI), a draw offer or answer, or a resignation. */
+/**
+ * Appends one entry: a Move (SAN or UCI), a draw offer or answer, or a resignation. A refusal of the
+ * referee (422) is the entry rolled back: no read, no resend, one line for the player.
+ */
 export async function act(ctx, { name, action, text }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
   const state = await readOne(ctx, game, { settle: true });
@@ -330,6 +352,7 @@ export async function act(ctx, { name, action, text }) {
   } catch (error) {
     if (error.code === "seq_conflict") throw new Error("your opponent acted first; read the Game again with: chessfax show " + name);
     if (error.code === "time_up") throw new Error(`time is up: ${error.fields.side} ran out`);
+    if (isRefusal(error)) throw new Error(refusalLine(entry, error));
     throw error;
   }
   const after = await readOne(ctx, game);
@@ -355,7 +378,8 @@ export async function play(ctx, { name, input = null, signal }) {
     const text = line.trim();
     if (!text) return;
     try {
-      await act({ ...ctx, out: () => {} }, { name, action: words[text] ?? "move", text });
+      // play prints the Game itself; a refused timeResult found on the way is still said.
+      await act({ ...ctx, out: () => {}, notice: ctx.out }, { name, action: words[text] ?? "move", text });
     } catch (error) {
       ctx.out(error.message);
     }
@@ -365,7 +389,8 @@ export async function play(ctx, { name, input = null, signal }) {
     relay: ctx.relayFor(game.relay),
     seat: seatOf(game),
     readGame: readAndPrint,
-    isOver: (state) => state.status === "closed" && !needsTimeResult(state),
+    // A Game whose timeResult the referee refused is over for this Seat: only the other can settle it.
+    isOver: (state) => state.status === "closed" && (!needsTimeResult(state) || refusedTimeResult(ctx, game)),
     onPresence: (message) => {
       if (message.live !== presence) ctx.out(message.live ? "Live: your opponent has this Game open." : "Your opponent is away.");
       presence = message.live;
