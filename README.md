@@ -1,8 +1,10 @@
 # ChessFax sample client
 
-A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.0 exactly as
-[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.0.0` states it. Read it if
-you want to write your own client. It is also the test client for the protocol: its tests send every
+A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.1 exactly as
+[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.1.0-rc.1` states it. Read it if
+you want to write your own client. It speaks 3.1's refusals: when the Relay's referee answers `422`
+`illegal_move`, `wrong_result` or `wrong_hash` to an entry, the client drops the entry, says so in one
+line and never resends it. It is also the test client for the protocol: its tests send every
 request in `protocol/vectors/requests-v3.json` and play whole Games through a relay.
 
 It needs Node 22 or later and has no dependencies. Node 20's built-in `WebSocket` fails to open a
@@ -83,6 +85,7 @@ Each file holds one concern. Read them in this order.
 | `src/relay.js` | One function per request, with the body each takes. |
 | `src/rules.js` | The rules of chess: legal Moves, SAN and UCI, the end of a Game, the canonical FEN and the digest. |
 | `src/game.js` | Replays a Game's entries, checks every Move, digest, end flag and Result, and builds the next entry: a Move, a draw offer or answer, a resignation, a `timeResult`. |
+| `src/referee.js` | The referee's three `422` refusals (protocol.md "v3.1"): how to recognise one, and the one line that tells the player. |
 | `src/live.js` | The live socket: the ticket, the subprotocol list, the ping, and what to do when the socket closes or fails. |
 | `src/log.js` | The Log Entry of a finished Game, its Entry Hash, the inclusion proof and the chain of Fingerprints. |
 | `src/seats.js` | The Seats file: the lock, the read and the write. |
@@ -105,6 +108,12 @@ These rules are the ones a new client most often gets wrong:
   it, and `result` is the Result your rules find. Take the Result of a closed Game from your own
   replay, and compare any Result the Relay states with it, a `timeResult` included. If one
   disagrees, stop: the Game is out of sync. Refuse a pin or a Time Control kind you do not know.
+- **A refusal is final for its entry.** On `422 illegal_move`, `wrong_result` or `wrong_hash`, roll the
+  pending entry back at once, with no read and no resend, and tell the player. The Relay stored
+  nothing and the Game goes on. Never build another entry from the `result` or `hash` a refusal
+  returns: they are for logs, and your own rules disagree with the referee. A refused `timeResult` is
+  dropped for good: this client keeps `timeResultRefused` in the Game's entry of the Seats file, so no
+  later read drafts it again and none throws.
 - **A read never writes.** Read with `POST /v3/sync`. Append a `timeResult` as its own step, and when
   the other Seat appended first (`game_closed`, `seq_conflict`), read the Game again.
 - **Read a Game with `POST /v3/sync`,** a batch of one to five Games. There is no other read.
@@ -166,6 +175,12 @@ npm test
   Seats file.
 - `test/time-result.test.js` checks that a read never appends, and that two Seats that read a Game
   closed by time at once both settle its `timeResult`.
+- `test/referee.test.js` checks that a refused Move, draw kind or resignation is sent once, never
+  resent and never followed by a read, and that a refused `timeResult` breaks no `show` or `games` and
+  is not drafted again.
+- `test/referee-vectors.test.js` plays every case of `protocol/vectors/referee-v3.1.json` through
+  `src/rules.js` and `src/game.js`: the client sends what the Relay accepts, and its rules reject or
+  derive differently what the Relay refuses.
 - `test/transport.test.js` checks a redirect, an answer that is not 2xx or not JSON, a timeout,
   `Retry-After` and a relay that cannot be reached, against a real HTTP server.
 - `test/cli.test.js` runs `bin/chessfax.js`: its help, an unknown flag, an unknown command, a missing
@@ -209,6 +224,8 @@ them:
 
 - **Time.** No Deadline, no `time_up`, no Outage Grace or Heartbeat, no Fail-safe. A Game closes by
   time only when a test calls `closeByTime()`, and the `deadline` it returns is never enforced.
+- **The referee.** It judges no entry: it answers `422` only where a test calls `refuseNext()`. The
+  referee's cases are held against the client's rules by `test/referee-vectors.test.js` instead.
 - **`timeResult`.** It checks `game_not_over`, `game_closed` once one is stored, and that `result` is
   the win of the side that did not run out or a draw. It does not refuse a `timeResult` on a v1
   Game, and it never closes an open Game whose Deadline has passed.
