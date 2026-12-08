@@ -186,7 +186,7 @@ npm test
 - `test/cli.test.js` runs `bin/chessfax.js`: its help, an unknown flag, an unknown command, a missing
   argument, a relay that cannot be reached, Node 20, and a whole Game with its error paths, with no
   seat secret on stdout or stderr.
-- `test/rules.test.js`, `test/conformance.test.js` and `test/log.test.js` check the rules and the
+- `test/rules.test.js`, `test/slow/conformance.test.js` (perft; `npm test` runs it alone, after the rest) and `test/log.test.js` check the rules and the
   Public Log against the vectors.
 - `test/game-state.test.js` checks that a wrong digest, ply, seq, Move, end flag or Result stops the
   Game as out of sync, and the Result a Game lost on time gets.
