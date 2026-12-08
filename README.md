@@ -1,7 +1,7 @@
 # ChessFax sample client
 
 A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.0 exactly as
-[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.0.0-rc.1` states it. Read it if
+[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.0.0` states it. Read it if
 you want to write your own client. It is also the test client for the protocol: its tests send every
 request in `protocol/vectors/requests-v3.json` and play whole Games through a relay.
 
@@ -114,6 +114,9 @@ These rules are the ones a new client most often gets wrong:
   opens and after each pushed entry. Polling `/v3/sync` misses nothing but presence. On Node 22, a
   refused upgrade fires `error` and never `close`, so treat an error before the open as a failed
   open.
+- **A `429 rate_limited` can come on any rate-limited request.** The limits are approximate
+  (protocol.md "Rate limits are approximate"), so never count your own requests to predict the
+  refusal. Wait the `Retry-After` seconds, then try again. The client reports the wait in its error.
 - **Check a Game in the Public Log with `POST /v3/log/entry`,** never with a whole-day read. Build the
   Log Entry from your own record of the Game, so the check also proves that the published Moves are
   the ones you played.
@@ -129,7 +132,7 @@ holder, not for this client.
 
 The tests check `src/rules.js` against `protocol/vectors/digest.json`, against published perft
 counts for five Positions, and against the protocol's rules conformance vectors (perft, legal Moves
-with their SAN, Results and whole Games), which `protocol/` holds from `v3.0.0-rc.3`. A Game that
+with their SAN, Results and whole Games), which `protocol/` holds from `v3.0.0`. A Game that
 ends by a resignation or an accepted draw is checked for its Moves only: that Result is a Game
 Event, which `src/game.js` reads, not a rule of chess. With an older `protocol/` that holds no
 rules vectors, `CHESSFAX_RULES_VECTORS` names a `vectors/` folder that does:
