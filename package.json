@@ -1,7 +1,7 @@
 {
   "name": "chessfax-sample-client",
   "version": "0.1.0",
-  "description": "A small command-line client for ChessFax, protocol 3.0",
+  "description": "A small command-line client for ChessFax, protocol 3.2",
   "license": "MIT",
   "type": "module",
   "private": true,

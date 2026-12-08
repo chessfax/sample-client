@@ -1,10 +1,12 @@
 # ChessFax sample client
 
-A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.1 exactly as
-[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.1.0-rc.1` states it. Read it if
+A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.2 exactly as
+[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.2.0-rc.1` states it. Read it if
 you want to write your own client. It speaks 3.1's refusals: when the Relay's referee answers `422`
 `illegal_move`, `wrong_result` or `wrong_hash` to an entry, the client drops the entry, says so in one
-line and never resends it. It is also the test client for the protocol: its tests send every
+line and never resends it. It speaks 3.2's Contacts: two players who have played make a shared secret
+by a Diffie-Hellman exchange the Relay cannot follow, then invite each other to Games with it (below).
+It is also the test client for the protocol: its tests send every
 request in `protocol/vectors/requests-v3.json` and play whole Games through a relay.
 
 It needs Node 22 or later and has no dependencies. Node 20's built-in `WebSocket` fails to open a
@@ -46,13 +48,55 @@ Run `bin/chessfax.js` with no command for every command: `find`, `switch-find` a
 (Find an opponent; `find` says when someone has waited longer at another Time Control, and
 `switch-find --days N` joins them through `POST /v3/match/switch`),
 `cancel` (an unredeemed Invite Code), `games`, `offer-draw`, `accept-draw`, `decline-draw`, `resign`,
-and `log` (check a finished Game in the Public Log).
+and `log` (check a finished Game in the Public Log), and the Contact commands below.
 
 `1` is the short name the client gives the Game in its Seats file. Each client numbers its own Games.
 
+## Contacts
+
+A Contact lets two players who have played once play again, with no identity beyond a secret their
+two phones share. Protocol 3.2 makes that secret by a Diffie-Hellman exchange (`protocol/protocol.md`,
+"v3.2"): each player offers a P-256 public key, the **Contact key**, and the secret comes from the
+two keys, so the Relay, which stores only the public keys, cannot compute it.
+
+```sh
+bin/chessfax.js contact-offer 1       # "Play again sometime": offer a Contact in Game 1
+bin/chessfax.js contacts              # reads your Games; a Contact appears when both of you have offered
+bin/chessfax.js contact-invite c1     # open a Contact Invite to Contact c1 (--side, --days)
+bin/chessfax.js contacts              # shows an invite from c1, and settles one you opened
+bin/chessfax.js contact-accept c1     # your yes: take the Seat of c1's invite and start the Game
+bin/chessfax.js contact-delete c1     # delete the Contact and cancel your open invite to it
+```
+
+A client sends one offer per Game (this one has no rematches, so a Game is its own chain), never in a
+Game that a Contact Invite started, and never redeems an invite without the player's `contact-accept`.
+It never prints a contact secret or a private key. What each part of `src/contact.js` does:
+
+- `makeKeyPair`: a fresh key pair for one offer. `contactKey` is the public key as 65 bytes (`0x04`, X, Y),
+  unpadded base64url, 87 characters.
+- `checkContactKey`: what a phone checks in the other Seat's key: the Relay's form, X and Y below `p`,
+  the point on the curve, and not its own key. A key that fails is dropped and this Seat's private key is
+  deleted with it.
+- `deriveSecret`: `z` (32 bytes, a leading zero kept) from ECDH, then HKDF-SHA256 with no salt and the
+  `info` `chessfax-contact-3.2.<lower key>.<higher key>`, the two keys compared as ASCII strings.
+- `inviteId(secret, n)`: the Contact Invite id, hex of HMAC-SHA256 of the decimal counter `n`.
+
+The order of saves is the protocol's, so a crash or a lost answer loses nothing:
+
+1. The key pair is saved with the Game, in the Seats file, before the offer is first sent. A retry sends
+   the same key. A `400` from a Relay that serves 3.1 or older deletes the pair and counts the offer as not sent.
+2. The other Seat's key is saved on first reading it, whether or not this Seat has offered, because the
+   Relay forgets it. Then the client reads the Game once more with `since` at its latest `seq`, to say that
+   it holds every entry: the Relay forgets a key only once both Seats have read past it, and the replaying
+   reads that use `since: 0` never say so.
+3. When both keys are held, one write stores the Contact (`secret`, `n` = 1) and deletes both keys.
+4. A Contact Invite's seat secret is written before the open or redeem request. `n` moves to `n + 1` in
+   the write that stores the Game the invite started: for the phone that redeems, after its answer; for
+   the phone that opened it, when `contacts` finds the Game started.
+
 ## Where your Seats are kept
 
-The Seats file holds each Game's id, its seat secret and its pin. A seat secret is the only proof
+The Seats file holds each Game's id, its seat secret and its pin, and each Contact's secret and counter. A seat secret is the only proof
 that a Seat is yours, and the Relay cannot recover it. The file is
 `$XDG_STATE_HOME/chessfax/seats.json` (by default `~/.local/state/chessfax/seats.json`), or the path in
 `CHESSFAX_SEATS` or `--seats`.
@@ -83,6 +127,7 @@ Each file holds one concern. Read them in this order.
 | `src/requests.js` | The 20 requests of v3: a fixed method and path each. The ids go in the JSON body. |
 | `src/transport.js` | Sends one request over HTTPS and turns an `error` answer, or any answer that is not 2xx, into a `RelayError` with its `code`. Refuses any path that is not in the table, refuses redirects, and times out after 30 seconds. |
 | `src/relay.js` | One function per request, with the body each takes. |
+| `src/contact.js` | Contacts: the Contact key, its check, the Diffie-Hellman secret, the invite ids, and what a read of the other Seat's offer changes. No I/O. |
 | `src/rules.js` | The rules of chess: legal Moves, SAN and UCI, the end of a Game, the canonical FEN and the digest. |
 | `src/game.js` | Replays a Game's entries, checks every Move, digest, end flag and Result, and builds the next entry: a Move, a draw offer or answer, a resignation, a `timeResult`. |
 | `src/referee.js` | The referee's three `422` refusals (protocol.md "v3.1"): how to recognise one, and the one line that tells the player. |
@@ -114,6 +159,11 @@ These rules are the ones a new client most often gets wrong:
   returns: they are for logs, and your own rules disagree with the referee. A refused `timeResult` is
   dropped for good: this client keeps `timeResultRefused` in the Game's entry of the Seats file, so no
   later read drafts it again and none throws.
+- **A Contact key is checked by the phone, not the Relay.** The Relay checks only its form. Check that X
+  and Y are below `p` and that the point is on the curve before you use it, drop it quietly if it fails,
+  and keep the key pair and the other Seat's key in the Seats file, never in a backup.
+- **Save the other Seat's `contactKey` the first time you read it,** then send a read whose `since` is at
+  the Game's latest `seq`. The Relay forgets a key only after both Seats' reads have passed it.
 - **A read never writes.** Read with `POST /v3/sync`. Append a `timeResult` as its own step, and when
   the other Seat appended first (`game_closed`, `seq_conflict`), read the Game again.
 - **Read a Game with `POST /v3/sync`,** a batch of one to five Games. There is no other read.
@@ -170,6 +220,12 @@ npm test
   socket that really opens: `bad_live_ticket`, close code `4001`, any other close, a Move made before
   the open, a message that is not JSON, `version_mismatch`, `unsupported_version`, and a per-Game
   error inside a sync `200`.
+- `test/contact.test.js` runs every `derivation` of `protocol/vectors/contacts-v3.2.json` in both
+  directions (`z`, `info`, the secret and the ids), every `keys` entry's Relay and phone verdicts, and
+  fresh key pairs.
+- `test/contact-flow.test.js` makes a Contact between two clients through a relay, in both orders of
+  offer, checks that the Relay forgets both keys, then opens, finds, redeems and counts a Contact
+  Invite, drops an off-curve key, handles a `400` from a 3.1 Relay, and checks that no secret is printed.
 - `test/seats.test.js` checks two commands at once in one process, six processes at once, a stale
   lock, the write, the folder and owner checks, a damaged file, and `new` and `redeem` against the
   Seats file.
@@ -194,8 +250,7 @@ npm test
 
 These things are not tested: that the write survives a crash (the `fsync` calls are not observed),
 two processes that take over the same stale lock at the same moment, the Relay's time rules (the
-fake relay has none, below), and any request the client does not send (join, Contact Invites,
-find).
+fake relay has none, below), and any request the client does not send (join, rematch).
 
 By default every test runs against `test/fake-relay.js`, a small stand-in for the Relay written for
 these tests. To run `test/game.test.js` against a real relay, for example the Relay under
@@ -205,8 +260,10 @@ these tests. To run `test/game.test.js` against a real relay, for example the Re
 CHESSFAX_TEST_RELAY=http://localhost:8787 npm test
 ```
 
-Against a real relay that test cannot seal a Log Day, so it skips the Public Log steps. The other
-test files use the fake relay's test hooks and always run against it.
+Against a real relay that test cannot seal a Log Day, so it skips the Public Log steps. The same
+variable runs `test/contact-flow.test.js` against a relay that serves protocol 3.2 (never staging or
+production: it names a relay on your machine); the two cases that need the fake relay's hooks skip.
+The other test files use the fake relay's test hooks and always run against it.
 
 Step 3 of `protocol/migration-v3.md` includes a raw `GET /v3/log?` (a bare `?`) that must get
 `400 bad_request`. This client refuses to send any path with a `?`, so send that request with a
@@ -231,15 +288,18 @@ them:
   Game, and it never closes an open Game whose Deadline has passed.
 - **The v1 entry format and claims.** It makes no Game pinned `"1.0"`, so it never reads a v1 append
   or a `claim`.
-- **Rematch and Contact kinds.** `rematchOffer`, `rematchAccept`, `rematchDecline` and
-  `contactOffer` get `400 bad_request`.
+- **Rematch kinds.** `rematchOffer`, `rematchAccept` and `rematchDecline` get `400 bad_request`.
+- **Contact offers.** It checks a `contactKey`'s form and that exactly one of `contact` and `contactKey`
+  is sent, but not the other rules of "Order of checks" around them, and it does not check a `contact`
+  half's rules beyond its form. It forgets a `contactKey` as "Forgetting a Contact key" says, from each
+  Seat's `since`.
 - **`log_full`.** No limit of 2,000 entries.
 - **A Move's `result`.** It does not check that it is a win for the mover or a draw.
-- **Idempotent re-append.** It compares `side`, `kind`, `uci`, `hash`, `ply` and `result`, not
-  `contact`.
-- **Join, Contact Invites, find.** `POST /v3/games/join`, the four `/v3/contact-invites/` requests
-  and `POST /v3/find` get `404 not_found`. `"invite": "token"` is accepted, and no join token is
-  returned.
+- **Idempotent re-append.** It compares `side`, `kind`, `uci`, `hash`, `ply`, `result`, `contact` and
+  `contactKey`.
+- **Join, find, and a Contact Invite's expiry.** `POST /v3/games/join` and `POST /v3/find` get
+  `404 not_found`. `"invite": "token"` is accepted, and no join token is returned. A Contact Invite
+  never expires after its 48 hours, and its open, read, redeem and cancel are not rate-limited.
 - **Pins.** `gameV` may be `"2.0"` or `"3.0"`, and a `"3.0"` Game is played as a `"2.0"` one.
   `version_mismatch` arises only on an append. The Matchmaker always pins `"2.0"`.
 - **Offer order.** `waitingTimeControls` lists each other Time Control once, by its oldest older
@@ -281,8 +341,8 @@ with the new tag's files and update `PROTOCOL_VERSION`.
 
 - It does not check a Game lost on time in the Public Log. Such an entry's end day is the day the
   Relay closed the Game, which no answer gives a client.
-- It offers and answers no rematch and uses no Contact Invite. `src/relay.js` can send the Contact
-  Invite requests, and the vector tests send them.
+- It offers and answers no rematch. A Contact it makes has no name for the other player, only `c1`,
+  `c2`, …, and it does not wait for an invite: `contacts` looks for one when you run it.
 - It keeps no pending entry between runs. If the answer to a Move is lost, run `show` to see whether
   the Relay stored it, and play the Move again if it did not.
 
