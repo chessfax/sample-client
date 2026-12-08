@@ -2159,6 +2159,14 @@ if it has at most 150 Moves, the most the Relay replays in one request; a longer
 checks until it ends. If the rules module fails on an entry, the Relay accepts the entry with 3.0's
 checks rather than refuse an entry it could not judge.
 
+### Analytics (v3.1)
+
+As v3's, with three more events, written as v2's events are (`blobs = [event]`, `doubles = [1]`,
+`indexes = [event]`): `referee_refused:<code>` for each refused entry (`<code>` is `illegal_move`,
+`wrong_result` or `wrong_hash`), `referee_unjudged` when a Game is marked not judged (more than 150
+Moves to rebuild, or stored entries the rules refuse), and `referee_failed` when the rules module
+fails on an entry. None names the Game, its Seats or the Move.
+
 ### What the phone does with this (v3.1)
 
 - Handle `422 illegal_move`, `422 wrong_result` and `422 wrong_hash` on every append: roll back the
