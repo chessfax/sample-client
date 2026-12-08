@@ -12,7 +12,8 @@ import * as commands from "../src/commands.js";
 import { startFakeRelay } from "./fake-relay.js";
 
 const dir = mkdtempSync(join(tmpdir(), "chessfax-live-"));
-const TIMING = { pingMs: 50, backoffStartMs: 40, backoffMaxMs: 160, reopenMs: 60 };
+// Long enough that a loaded CI runner's request times stay well inside each wait.
+const TIMING = { pingMs: 50, backoffStartMs: 200, backoffMaxMs: 800, reopenMs: 300 };
 let relay;
 before(async () => (relay = await startFakeRelay()));
 after(() => relay.close());
@@ -49,7 +50,7 @@ async function pair(prefix, options = {}) {
 }
 
 const until = async (check, what) => {
-  for (let i = 0; i < 300 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 1000 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
   assert.ok(check(), what);
 };
 const tickets = (who) => who.log.filter((r) => r.what === "POST /v3/live/ticket");
@@ -71,7 +72,7 @@ test("bad_live_ticket: one new ticket at once, then polling with a wait from 5 s
   const at = tickets(b).slice(0, 6).map((r) => r.at);
   const gaps = at.slice(1).map((t, i) => t - at[i]);
   assert.ok(gaps[0] < TIMING.backoffStartMs, `the second ticket comes at once (${gaps[0]} ms)`);
-  for (const [i, wait] of [40, 80, 160, 160].entries()) {
+  for (const [i, wait] of [200, 400, 800, 800].entries()) {
     assert.ok(gaps[i + 1] >= wait - 5, `wait ${i + 1} is at least ${wait} ms (${gaps[i + 1]} ms)`);
   }
   const between = b.log.filter((r) => r.at > at[1] && r.at < at[2]).map((r) => r.what);
@@ -81,6 +82,18 @@ test("bad_live_ticket: one new ticket at once, then polling with a wait from 5 s
   await until(() => b.lines.includes("1. e4"), "the Move arrives once the socket opens");
   stop.abort();
   await playing;
+});
+
+test("play stopped while its ticket is asked for ends, and holds no socket open", async () => {
+  const stop = new AbortController();
+  const stopping = async (url, init) => {
+    const res = await fetch(url, init);
+    if (url.endsWith("/v3/live/ticket")) stop.abort();
+    return res;
+  };
+  const { b } = await pair("stopped", { b: { fetchImpl: stopping } });
+  await commands.play(b.ctx, { name: "1", signal: stop.signal });
+  assert.equal(b.log.filter((r) => r.what === "UPGRADE").length, 0, "no socket was opened after the stop");
 });
 
 test("close code 4001: no new ticket without the player", async () => {
@@ -195,6 +208,8 @@ test("a per-Game error inside a sync 200 ends play with a plain message", async 
   const playing = commands.play(b.ctx, { name: "1" });
   await until(() => opened(b), "the socket opened");
   gone = true;
+  // Attached first: play may end before the Move's own request returns.
+  const ended = assert.rejects(playing, { message: "Game 1: game_not_found" });
   await commands.act(a.ctx, { name: "1", action: "move", text: "e4" });
-  await assert.rejects(playing, { message: "Game 1: game_not_found" });
+  await ended;
 });
