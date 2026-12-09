@@ -1,11 +1,16 @@
 // A small stand-in for the Relay, for tests only: protocol v3.0 as protocol.md states it, for the
-// requests and rules this client uses, on node:http with a minimal WebSocket server. It is not the
+// requests and rules this client uses, on node:http with a minimal WebSocket server, with v3.2's Contact
+// keys and v3.4's store of notes (NoteStore below, after the model Relay of chessfax/protocol's
+// scripts/rating-vectors.mjs). It is not the
 // Relay (github.com/chessfax/relay) and checks far less: README.md, "What the fake relay does not
 // check", lists the difference. It records the raw request line of every request it receives, so a
 // test can check that no id ever reached a path.
 
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
+import { b64u, decode, sign, token as noteToken, verify, dayNumber, dayDate } from "../protocol/rating/note.js";
+import { update, START } from "../protocol/rating/glicko2.js";
+import { replay, timeResult } from "../protocol/rules/chess.js";
 
 const sha256hex = (data) => createHash("sha256").update(data).digest("hex");
 const sha256 = (...parts) => createHash("sha256").update(Buffer.concat(parts)).digest();
@@ -23,6 +28,7 @@ class Refusal extends Error {
 const refuse = (status, code, fields) => {
   throw new Refusal(status, code, fields);
 };
+const HANG_UP = Symbol("the client hangs up");
 
 const ROUTES = {
   "GET /health": "health",
@@ -43,6 +49,9 @@ const ROUTES = {
   "GET /v3/log": "logIndex",
   "POST /v3/log/day": "logDay",
   "POST /v3/log/entry": "logEntry",
+  "POST /v3/note/settle": "noteSettle",
+  "POST /v3/note/renew": "noteRenew",
+  "GET /v3/note/keys": "noteKeys",
 };
 
 /** RFC 6962 section 2.1: the Merkle Tree Hash and the audit path PATH(m, D[n]). */
@@ -74,7 +83,181 @@ const canonicalEntry = (e) =>
 const canonicalDay = (d) => `{"day":"${d.day}","prev":"${d.prev}","count":${d.count},"root":"${d.root}"}`;
 const dateOf = (ms) => new Date(Math.floor(ms / DAY_MS) * DAY_MS).toISOString().slice(0, 10);
 
-export async function startFakeRelay({ now = () => Date.now() } = {}) {
+const hex = (bytes) => Buffer.from(bytes).toString("hex");
+const EXPIRY_DAYS = 180;
+const OVERDUE_DAYS = 30;
+const USE_KEPT_DAYS = EXPIRY_DAYS + 1;
+
+/**
+ * The Relay's store of notes and the Matchmaker's part in opening a rated Ticket (protocol.md "v3.4"),
+ * written after the model Relay of chessfax/protocol's scripts/rating-vectors.mjs, which the spec and
+ * vectors/rating-v3.4.json were checked against. Days are UTC days since 1970-01-01, from [now]. Nothing is
+ * sealed or hashed under a key, and nothing is ever deleted: a use is found only through its `until`.
+ */
+export class NoteStore {
+  /** [keys]: { kid, raw (32 bytes), privateKey (WebCrypto), signs, acceptedUntil (a day or null) }. */
+  constructor({ now, keys, tokenKey }) {
+    Object.assign(this, { now, keys, tokenKey, uses: new Map(), results: new Map(), writes: 0 });
+  }
+
+  static async create(now) {
+    const store = new NoteStore({ now, keys: [], tokenKey: randomBytes(32) });
+    await store.rotate();
+    return store;
+  }
+
+  today() {
+    return Math.floor(this.now() / DAY_MS);
+  }
+
+  /** The keys the Relay accepts: a replaced key until its `acceptedUntil`, then it leaves the list. */
+  accepted() {
+    return this.keys.filter((k) => k.acceptedUntil === null || this.today() <= k.acceptedUntil);
+  }
+
+  /** A new key gets the next kid and signs from now on; the key it replaces is accepted 181 more days. */
+  async rotate() {
+    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+    for (const k of this.keys) if (k.signs) Object.assign(k, { signs: false, acceptedUntil: this.today() + USE_KEPT_DAYS });
+    this.keys.push({ kid: Math.max(0, ...this.keys.map((k) => k.kid)) + 1, raw, privateKey: pair.privateKey, signs: true, acceptedUntil: null });
+  }
+
+  /** A key taken out at once: it leaves the list, and when it was signing a new key replaces it. */
+  async revoke(kid) {
+    if (this.keys.find((k) => k.kid === kid)?.signs) await this.rotate();
+    this.keys = this.keys.filter((k) => k.kid !== kid);
+  }
+
+  keysAnswer() {
+    return {
+      keys: this.accepted().sort((a, b) => b.kid - a.kid).map((k) => ({
+        kid: k.kid, publicKey: b64u(k.raw), signs: k.signs, acceptedUntil: k.acceptedUntil === null ? null : dayDate(k.acceptedUntil),
+      })),
+    };
+  }
+
+  async issue(fields, day) {
+    const signing = this.keys.find((k) => k.signs);
+    return sign({ ...fields, kid: signing.kid, day: dayDate(day), id: new Uint8Array(randomBytes(16)) }, signing.privateKey);
+  }
+
+  /** A use or hold, unless it is past the used note's day + 181. */
+  use(key) {
+    const u = this.uses.get(key);
+    return u && this.today() <= u.until ? u : undefined;
+  }
+
+  /** Steps 1 to 3 of "Errors (v3.4)": the key and signature, a stored use or hold, the expiry. The form was checked at step 10. */
+  async read(text, request) {
+    const d = decode(text);
+    const key = this.accepted().find((k) => k.kid === d.note.kid);
+    if (!key || !(await verify(d, key.raw))) refuse(401, "bad_note");
+    const u = this.use(hex(d.note.id));
+    if (u && u.request !== request) refuse(409, "note_spent");
+    if (u?.answer) return { stored: u.answer };
+    if (!u && this.today() > dayNumber(d.note.day) + EXPIRY_DAYS) refuse(409, "note_expired");
+    return { note: d.note, held: u };
+  }
+
+  overdue(note) {
+    return note.open.some((t) => {
+      const r = this.results.get(hex(t));
+      return r && !r.settled && this.today() > r.day + OVERDUE_DAYS;
+    });
+  }
+
+  /**
+   * `POST /v3/match` with a note or "new": the hold, then [matchmaker](token, shown), then the use with its
+   * answer. [matchmaker] opens the Ticket with the token unless it already did, and gives the Ticket's state,
+   * or null when it finds a Ticket for this seat that the request did not open, or "full". Gives the answer,
+   * or null for a note that was not used. [hangUp] stops after the Matchmaker's step, as a client that hangs up.
+   */
+  async open(text, seatHash, matchmaker, { hangUp = false } = {}) {
+    const request = `match ${hex(seatHash)}`;
+    let note, key, held;
+    if (text === "new") {
+      key = `new ${hex(seatHash)}`;
+      held = this.use(key);
+      if (held?.answer) return held.answer;
+      note = { ...START, games: 0, conduct: 0, open: [] };
+    } else {
+      const r = await this.read(text, request);
+      if (r.stored) return r.stored;
+      ({ note, held } = r);
+      key = hex(note.id);
+      if (!held && note.open.length >= 5) refuse(409, "note_full");
+      if (!held && this.overdue(note)) refuse(409, "note_overdue");
+    }
+    if (!held) {
+      held = { request, day: this.today(), token: await noteToken(this.tokenKey, seatHash, this.now()), until: (text === "new" ? this.today() : dayNumber(note.day)) + USE_KEPT_DAYS };
+      this.uses.set(key, held);
+    }
+    const shown = { rating: note.rating, deviation: note.deviation, games: note.games, conduct: note.conduct, open: note.open.length + 1 };
+    const state = matchmaker(held.token, shown);
+    if (state === null || state === "full") {
+      this.uses.delete(key);
+      if (state === "full") refuse(429, "matchmaker_full");
+      return null;
+    }
+    if (hangUp) return { hungUp: true };
+    held.answer ??= { ...state, note: await this.issue({ ...note, open: [...note.open, held.token] }, held.day), token: b64u(held.token) };
+    return held.answer;
+  }
+
+  async settle(text) {
+    const r = await this.read(text, "settle");
+    if (r.stored) return r.stored;
+    const { note } = r;
+    const written = note.open
+      .map((t) => ({ t, r: this.results.get(hex(t)) }))
+      .filter((x) => x.r && !x.r.settled)
+      .sort((x, y) => x.r.at - y.r.at || Buffer.compare(Buffer.from(x.t), Buffer.from(y.t)));
+    if (!written.length) refuse(409, "game_not_over");
+    let fields = { ...note, open: note.open.filter((t) => !written.some((x) => x.t === t)) };
+    const settled = [];
+    for (const { t, r: result } of written) {
+      if (result.outcome === "rated") {
+        fields = { ...fields, ...update(fields, result.opponent, result.score), games: Math.min(4294967295, fields.games + 1), conduct: Math.min(65535, fields.conduct + result.conduct) };
+        settled.push({ token: b64u(t), outcome: "rated", score: result.score, conduct: result.conduct });
+      } else {
+        settled.push({ token: b64u(t), outcome: "unrated" });
+      }
+      this.results.set(hex(t), { day: result.day, settled: true });
+    }
+    const answer = { note: await this.issue(fields, this.today()), settled };
+    this.uses.set(hex(note.id), { request: "settle", answer, until: dayNumber(note.day) + USE_KEPT_DAYS });
+    return answer;
+  }
+
+  async renew(text) {
+    const r = await this.read(text, "renew");
+    if (r.stored) return r.stored;
+    if (this.overdue(r.note)) refuse(409, "note_overdue");
+    const answer = { note: await this.issue(r.note, this.today()) };
+    this.uses.set(hex(r.note.id), { request: "renew", answer, until: dayNumber(r.note.day) + USE_KEPT_DAYS });
+    return answer;
+  }
+
+  /** A Game closes, or a Ticket ends unpaired: the result of [token] (16 bytes), written once and never after its settle. */
+  write(token, result) {
+    const t = hex(token);
+    if (!this.results.has(t)) this.results.set(t, { ...result, day: this.today(), at: ++this.writes });
+  }
+}
+
+/** A note's form (step 10): a well-formed note, or "new" where [fresh] allows it. */
+const checkNoteForm = (note, { fresh = false } = {}) => {
+  if (fresh && note === "new") return;
+  if (typeof note !== "string" || decode(note).error) refuse(400, "bad_request");
+};
+
+/**
+ * Starts the fake relay. [now] is its clock. With [ratings] false it is a 3.2 Relay: it ignores a `note`,
+ * answers none, and has no `/v3/note/` requests.
+ */
+export async function startFakeRelay({ now = () => Date.now(), ratings = true } = {}) {
+  const notes = ratings ? await NoteStore.create(now) : null;
   const requests = [];
   const games = new Map();
   const tickets = new Map();
@@ -142,7 +325,14 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     return game;
   }
 
+  /** The seq of the latest entry the Relay has sent [side], in a read or on the live socket: the conduct count's "abandoned". */
+  function sent(game, side, entries) {
+    game.sentUpTo ??= { white: 0, black: 0 };
+    for (const e of entries) game.sentUpTo[side] = Math.max(game.sentUpTo[side], e.seq);
+  }
+
   function view(game, side, since) {
+    sent(game, side, game.entries.filter((e) => e.seq > since));
     const latest = game.entries.at(-1);
     const turnStart = game.entries.findLast((e) => e.kind === "move")?.serverTime ?? game.startedAt;
     const status = game.ended ? "closed" : game.startedAt === null ? "waiting" : "active";
@@ -154,7 +344,45 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       deadline: status === "active" ? turnStart + game.timeControl.days * DAY_MS : null,
       ended: game.ended, rematch: null, serverTime: now(),
       entries: game.entries.filter((e) => e.seq > since),
+      ...(game.rating ? { rating: game.rating } : {}),
     };
+  }
+
+  /** The Seat's score in half points by the Game's Result; a Game closed by time takes the time rule's Result. */
+  function scoreOf(game, side) {
+    const { ended } = game;
+    let result = ended.result;
+    if (ended.reason === "resignation") result = ended.side === "white" ? "0-1" : "1-0";
+    if (ended.reason === "agreement") result = "1/2-1/2";
+    if (ended.reason === "time") {
+      const { plies } = replay(game.entries.filter((e) => e.kind === "move").map((e) => e.uci));
+      result = timeResult(plies.at(-1).pos);
+    }
+    if (result === "1/2-1/2") return 1;
+    return (result === "1-0") === (side === "white") ? 2 : 0;
+  }
+
+  /** "The conduct count": 1 for a Seat that ran out of time without having been sent the Opponent's latest Move, or after a refusal of its own since that Move. */
+  function conductOf(game, side) {
+    if (game.ended.reason !== "time" || game.ended.side !== side) return 0;
+    const theirs = game.entries.findLast((e) => e.kind === "move" && e.side !== side)?.seq ?? 0;
+    const abandoned = theirs > 0 && (game.sentUpTo?.[side] ?? 0) < theirs;
+    const refusedSince = (game.refusedAt?.[side] ?? -1) >= theirs;
+    return abandoned || refusedSince ? 1 : 0;
+  }
+
+  /** Writes the result of each Seat's token when the Game closes ("Results"). */
+  function writeResults(game) {
+    if (!notes) return;
+    const rated = Boolean(game.rating) && game.entries.some((e) => e.kind === "move");
+    for (const side of ["white", "black"]) {
+      const token = game.tokens?.[side];
+      if (!token) continue;
+      const other = game.rating?.[side === "white" ? "black" : "white"];
+      notes.write(token, rated
+        ? { outcome: "rated", score: scoreOf(game, side), conduct: conductOf(game, side), opponent: { rating: other.rating, deviation: other.deviation } }
+        : { outcome: "unrated" });
+    }
   }
 
   /** A read's `since` says the Seat holds every entry up to it. A key is forgotten once both Seats do (protocol.md "v3.2"). */
@@ -171,6 +399,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
   function close(game, ended) {
     game.ended = ended;
     game.openDrawBy = null;
+    writeResults(game);
     const moves = game.entries.filter((e) => e.kind === "move");
     if (moves.length === 0) return;
     const first = Math.floor(moves[0].serverTime / DAY_MS);
@@ -228,7 +457,10 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     if (kind === "resign") close(game, { reason: "resignation", side });
     if (kind === "drawAccept") close(game, { reason: "agreement" });
     if (kind === "timeResult") game.ended = { ...game.ended, result };
-    for (const s of ["white", "black"]) sockets.get(`${game.gameId}/${s}`)?.send({ type: "entry", entry });
+    for (const s of ["white", "black"]) {
+      const socket = sockets.get(`${game.gameId}/${s}`);
+      if (socket?.send({ type: "entry", entry })) sent(game, s, [entry]);
+    }
     return { status: 201, body: { entry } };
   }
 
@@ -240,6 +472,8 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     Object.assign(a, { gameId: game.gameId, side: "white" });
     Object.assign(b, { gameId: game.gameId, side: "black" });
     game.seats = { white: a.key, black: b.key };
+    game.tokens = { white: a.token, black: b.token };
+    if (a.shown && b.shown) game.rating = { white: a.shown, black: b.shown };
   }
 
   function matchAnswer(ticket) {
@@ -249,7 +483,31 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       return { status: "waiting", ticketExpiresAt: ticket.openedAt + 7 * DAY_MS, ...(waitingTimeControls.length ? { waitingTimeControls } : {}) };
     }
     const game = games.get(ticket.gameId);
-    return { status: "matched", v: game.v, gameId: game.gameId, side: ticket.side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now() };
+    return {
+      status: "matched", v: game.v, gameId: game.gameId, side: ticket.side, timeControl: game.timeControl, startedAt: game.startedAt, serverTime: now(),
+      ...(game.rating ? { rating: game.rating } : {}),
+    };
+  }
+
+  /** Opens a Ticket and pairs it with a waiting one at the same Time Control. [token] and [shown] are a rated Ticket's. */
+  function openTicket(key, timeControl, token = null, shown = null) {
+    const ticket = { key, timeControl, openedAt: now(), order: ++ticketCount, gameId: null, side: null, token, shown };
+    tickets.set(key, ticket);
+    const i = waitingTickets.findIndex((t) => JSON.stringify(t.timeControl) === JSON.stringify(ticket.timeControl));
+    if (i < 0) waitingTickets.push(ticket);
+    else pair(waitingTickets.splice(i, 1)[0], ticket);
+    return ticket;
+  }
+  // The Matchmaker's keyed hashes of the tokens it opened a Ticket with, here the tokens in hex.
+  const openedTokens = new Set();
+
+  /** A waiting Ticket expires 7 days after it opened, and a rated one gets its result (`unrated`) then. */
+  function expireTickets() {
+    for (const ticket of waitingTickets.filter((t) => now() >= t.openedAt + 7 * DAY_MS)) {
+      waitingTickets.splice(waitingTickets.indexOf(ticket), 1);
+      tickets.delete(ticket.key);
+      if (ticket.token) notes?.write(ticket.token, { outcome: "unrated" });
+    }
   }
 
   const contactId = (id) => {
@@ -262,7 +520,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
   });
 
   const handlers = {
-    health: () => ({ status: 200, body: { status: "ok", protocol: "3.2", majors: [1, 2, 3], commit: "fake" } }),
+    health: () => ({ status: 200, body: { status: "ok", protocol: ratings ? "3.4" : "3.2", majors: [1, 2, 3], commit: "fake" } }),
     create: (body) => {
       checkTimeControl(body.timeControl);
       if (!["white", "black"].includes(body.side) || !["code", "token"].includes(body.invite ?? "code")) refuse(400, "bad_request");
@@ -336,16 +594,28 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       liveTickets.set(ticket, { gameId: game.gameId, side, expiresAt: now() + 60_000 });
       return { status: 200, body: { ticket, expiresAt: now() + 60_000 } };
     },
-    matchOpen: (body) => {
+    matchOpen: async (body) => {
       if (!SECRET.test(body.seatSecret ?? "")) refuse(400, "bad_request");
       const key = seatHash(body.seatSecret);
-      if (!tickets.has(key)) {
-        checkTimeControl(body.timeControl);
-        const ticket = { key, timeControl: body.timeControl, openedAt: now(), order: ++ticketCount, gameId: null, side: null };
-        tickets.set(key, ticket);
-        const i = waitingTickets.findIndex((t) => JSON.stringify(t.timeControl) === JSON.stringify(ticket.timeControl));
-        if (i < 0) waitingTickets.push(ticket);
-        else pair(waitingTickets.splice(i, 1)[0], ticket);
+      if (!tickets.has(key)) checkTimeControl(body.timeControl);
+      if (notes && body.note !== undefined) {
+        checkNoteForm(body.note, { fresh: true });
+        const hangUpNow = hangUp;
+        hangUp = false;
+        const answer = await notes.open(body.note, Buffer.from(key, "hex"), (token, shown) => {
+          if (openedTokens.has(hex(token))) {
+            // A retry that finishes after its Ticket is gone: "waiting" with no ticketExpiresAt (v3.4).
+            const opened = [...tickets.values()].find((t) => t.token && hex(t.token) === hex(token));
+            return opened ? matchAnswer(opened) : { status: "waiting" };
+          }
+          if (tickets.has(key)) return null;
+          openedTokens.add(hex(token));
+          return matchAnswer(openTicket(key, body.timeControl, token, shown));
+        }, { hangUp: hangUpNow });
+        if (answer?.hungUp) throw HANG_UP;
+        if (answer) return { status: 200, body: answer };
+      } else if (!tickets.has(key)) {
+        openTicket(key, body.timeControl);
       }
       return { status: 200, body: matchAnswer(tickets.get(key)) };
     },
@@ -372,6 +642,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       if (ticket.gameId !== null) refuse(409, "ticket_matched", matchAnswer(ticket));
       tickets.delete(ticket.key);
       waitingTickets.splice(waitingTickets.indexOf(ticket), 1);
+      if (ticket.token) notes?.write(ticket.token, { outcome: "unrated" });
       return { status: 200, body: { cancelled: true } };
     },
     contactOpen: (body) => {
@@ -417,6 +688,15 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       contactInvites.delete(id);
       return { status: 200, body: { cancelled: true, gameId: game.gameId } };
     },
+    noteSettle: async (body) => {
+      checkNoteForm(body.note);
+      return { status: 200, body: await notes.settle(body.note) };
+    },
+    noteRenew: async (body) => {
+      checkNoteForm(body.note);
+      return { status: 200, body: await notes.renew(body.note) };
+    },
+    noteKeys: () => ({ status: 200, body: notes.keysAnswer() }),
     logIndex: () => ({
       status: 200,
       body: { first: sealed[0]?.day ?? null, latest: sealed.at(-1)?.day ?? null, days: sealed.map(({ entries, ...d }) => d) },
@@ -446,7 +726,7 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     };
     try {
       const path = req.url.split("?")[0];
-      const known = Object.keys(ROUTES).some((r) => r.endsWith(` ${path}`));
+      const known = Object.keys(ROUTES).some((r) => r.endsWith(` ${path}`)) && (ratings || !path.startsWith("/v3/note/"));
       const handler = ROUTES[`${req.method} ${path}`];
       if (!known) refuse(404, "not_found");
       if (!handler) refuse(405, "method_not_allowed");
@@ -454,9 +734,11 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       const injected = refusals.get(`${req.method} ${path}`);
       if (injected) {
         refusals.delete(`${req.method} ${path}`);
+        if (injected[0] === 422 && path === "/v3/events") refusedEntry(bytes, bearerOf(req));
         refuse(...injected);
       }
       if (bytes.length > 4096) refuse(413, "body_too_large");
+      expireTickets();
       let body = null;
       if (req.method === "POST") {
         try {
@@ -468,9 +750,10 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
         if (handler === "append") checkPin(body.v);
         else checkV(body.v);
       }
-      const { status, body: out } = handlers[handler](body, bearerOf(req));
+      const { status, body: out } = await handlers[handler](body, bearerOf(req));
       answer(status, out);
     } catch (error) {
+      if (error === HANG_UP) return req.socket.destroy();
       if (!(error instanceof Refusal)) throw error;
       answer(error.status, { error: { code: error.code, message: error.code, ...error.fields } });
     }
@@ -514,6 +797,17 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
     presenceAt.set(key, now());
     sockets.get(peer)?.send(presence(peer, key));
   });
+
+  /** A referee refusal of an entry: the Seat's latest refused entry, at the Game's latest seq, for the conduct count. */
+  function refusedEntry(bytes, bearer) {
+    try {
+      const game = games.get(JSON.parse(bytes.toString("utf8")).gameId);
+      const side = game && sideOf(game, bearer);
+      if (side) (game.refusedAt ??= {})[side] = game.entries.at(-1)?.seq ?? 0;
+    } catch {}
+  }
+
+  let hangUp = false;
 
   function presence(self, peer) {
     const here = (k) => sockets.has(k) && now() - (presenceAt.get(k) ?? -Infinity) <= 10_000;
@@ -562,6 +856,17 @@ export async function startFakeRelay({ now = () => Date.now() } = {}) {
       const plies = game.entries.findLast((e) => e.kind === "move")?.ply ?? 0;
       game.ended = { reason: "time", side: plies % 2 === 0 ? "white" : "black" };
       game.openDrawBy = null;
+      writeResults(game);
+    },
+    /** The store of notes, for a test to look into. */
+    notes,
+    /** Replaces the signing key, as a rotation does: the old key is accepted 181 more days. */
+    rotateNoteKey: () => notes.rotate(),
+    /** Takes a key out at once, as for a leaked key: its notes get 401 bad_note. */
+    revokeNoteKey: (kid) => notes.revoke(kid),
+    /** The next rated POST /v3/match stops after the Matchmaker's step and closes the connection: its answer is lost. */
+    hangUpNextMatch: () => {
+      hangUp = true;
     },
     /** Makes every live ticket fail to open, as a replaced ticket key does. */
     forgetTickets: () => liveTickets.clear(),
@@ -612,7 +917,11 @@ function wsConnection(socket, { onText, onClose }) {
   socket.on("close", finish);
   socket.on("error", finish);
   return {
-    send: (message) => !closed && frame(1, Buffer.from(JSON.stringify(message))),
+    send: (message) => {
+      if (closed) return false;
+      frame(1, Buffer.from(JSON.stringify(message)));
+      return true;
+    },
     sendText: (text) => !closed && frame(1, Buffer.from(text)),
     close: (code) => {
       if (closed) return;

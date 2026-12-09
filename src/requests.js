@@ -1,8 +1,11 @@
-// Every request of protocol v3.0 ("Request shapes (v3)" in protocol.md), as a fixed method and path.
+// Every request of protocol v3.0 ("Request shapes (v3)" in protocol.md) and the three of v3.4's rating
+// note ("Requests (v3.4)"), as a fixed method and path.
 // No path holds an id: the ids travel in the JSON body, and the live socket carries a one-use ticket.
-// test/vectors.test.js checks this table against protocol/vectors/requests-v3.json.
+// test/vectors.test.js checks this table against protocol/vectors/requests-v3.json and the v3.4 table.
 
 export const V = "3.0";
+/** The `v` of a request that carries a rating note (protocol.md "Requests (v3.4)"). */
+export const V_NOTE = "3.4";
 
 export const REQUESTS = {
   health: { method: "GET", path: "/health" },
@@ -26,6 +29,9 @@ export const REQUESTS = {
   log_day: { method: "POST", path: "/v3/log/day" },
   log_entry: { method: "POST", path: "/v3/log/entry" },
   find: { method: "POST", path: "/v3/find" },
+  note_settle: { method: "POST", path: "/v3/note/settle" },
+  note_renew: { method: "POST", path: "/v3/note/renew" },
+  note_keys: { method: "GET", path: "/v3/note/keys" },
 };
 
 /**

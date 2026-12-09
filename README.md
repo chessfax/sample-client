@@ -1,11 +1,13 @@
 # ChessFax sample client
 
-A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.2 exactly as
-[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.2.0-rc.1` states it. Read it if
+A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.4 exactly as
+[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.4.0-rc.2` states it. Read it if
 you want to write your own client. It speaks 3.1's refusals: when the Relay's referee answers `422`
 `illegal_move`, `wrong_result` or `wrong_hash` to an entry, the client drops the entry, says so in one
 line and never resends it. It speaks 3.2's Contacts: two players who have played make a shared secret
 by a Diffie-Hellman exchange the Relay cannot follow, then invite each other to Games with it (below).
+It speaks 3.4's ratings: Find an opponent Games are rated, and the phone carries its own rating as a
+note the Relay signs (below).
 It is also the test client for the protocol: its tests send every
 request in `protocol/vectors/requests-v3.json` and play whole Games through a relay.
 
@@ -48,7 +50,7 @@ Run `bin/chessfax.js` with no command for every command: `find`, `switch-find` a
 (Find an opponent; `find` says when someone has waited longer at another Time Control, and
 `switch-find --days N` joins them through `POST /v3/match/switch`),
 `cancel` (an unredeemed Invite Code), `games`, `offer-draw`, `accept-draw`, `decline-draw`, `resign`,
-and `log` (check a finished Game in the Public Log), and the Contact commands below.
+and `log` (check a finished Game in the Public Log), `rating`, and the Contact commands below.
 
 `1` is the short name the client gives the Game in its Seats file. Each client numbers its own Games.
 
@@ -94,9 +96,90 @@ The order of saves is the protocol's, so a crash or a lost answer loses nothing:
    the write that stores the Game the invite started: for the phone that redeems, after its answer; for
    the phone that opened it, when `contacts` finds the Game started.
 
+## Ratings
+
+Protocol 3.4 rates Games that Find an opponent pairs (`protocol/protocol.md`, "v3.4"). The Relay keeps no
+account. The phone carries its rating as a **note**: its rating, deviation and volatility (Glicko-2), its
+rated Games, its conduct count, the day it was issued, the tokens of its open Games, and the Relay's
+Ed25519 signature. Every request that carries the note uses it and answers the next one, so an older note
+can never be shown again to undo a loss.
+
+```sh
+bin/chessfax.js find                  # a rated Ticket: sends the note, or "new" for a first one
+bin/chessfax.js find --unrated        # sends no note: the Game is unrated, as in 3.2
+bin/chessfax.js rating                # your rating, "?" while provisional, and what is not counted yet
+bin/chessfax.js rating --start-over   # drop the note: the next rated Ticket starts again at 1500
+```
+
+When `find` is matched it prints the Opponent's numbers from the answer's `rating`: rating, deviation,
+rated Games and conduct. `show` prints both sides' numbers for a rated Game. Nothing prints the note, a
+token or a seat secret. Rated Games happen only through Find an opponent: the client never sends a note on
+an Invite Code or a Contact Invite.
+
+The client keeps one note for one Relay in the Seats file, under `rating`: the note, the request in flight
+(`pending`), and a history of its settles. Each Ticket opened with the note keeps its `token`, and so does
+the Game it becomes, with the matched `rating`. In this order:
+
+1. **One request at a time.** A request that carries the note (`POST /v3/match`, `POST /v3/note/settle`,
+   `POST /v3/note/renew`) is written to `pending` before it is first sent. Until it has an answer, every
+   command sends that same request again before any other. The Relay answers a retry with its stored
+   answer, so a lost answer loses nothing. Once a rated Ticket has its token, `find` reads it with
+   `GET /v3/match` and never sends a `POST` without the note for it, which would open an unrated Ticket in
+   place of an expired one.
+2. **Check, then replace.** The note in an answer is checked before it is kept: well formed, signed under a
+   key of `GET /v3/note/keys` (read once an hour, and read again once when a note names a kid the list
+   lacks; never for any other failure), and holding exactly the open Games the request leaves: the presented note's tokens, plus the
+   Ticket's `token` after a Ticket (an answer with a note and no `token` fails), less the settled tokens
+   after a settle, the same after a renewal. One write then replaces the note and clears `pending`, as long
+   as the Seats file still holds the note the request carried (another command of the phone may have kept
+   an answer for it first). A note that fails the check is not kept, and `pending` stays.
+3. **Settle as soon as something ends.** When a read finds a Game with a token closed, or a Ticket with a
+   token ends unpaired (`cancel-find`, an expired Ticket), the next settle takes in every result the Relay
+   has written, in the Relay's order. When `find` finds its rated Ticket expired (`404 ticket_not_found`),
+   it forgets the Ticket, settles its token, and opens a new rated Ticket. A Ticket request sent again
+   after its Ticket is gone answers `waiting` with a note and a `token` but no `ticketExpiresAt`: the
+   client keeps the note, reads the Ticket with `GET /v3/match`, and on `404 ticket_not_found` forgets it
+   and settles the token. `games`, `show`, a Move and `play` settle at their end.
+4. **Renew after 90 days.** A note more than 90 days old is renewed, so it does not expire at 180.
+5. **The refusals.** `409 note_overdue` (a result unsettled for 30 days) and `409 note_full` (5 open
+   Games) on a Ticket: settle, then open the Ticket again. `409 game_not_over` on a settle: nothing has
+   ended yet. These and the refusals that come before the note is read (`400 bad_request`,
+   `405 method_not_allowed`, `413 body_too_large`, `426 upgrade_required`, `429`, an unsupported version or
+   Time Control) did not use the note: `pending` is cleared and the note kept. An answer with no `note` (a
+   Relay older than 3.4) leaves the note unused and the Ticket unrated. Any other `4xx`, or an answer whose
+   note fails step 2, may have used the note, so `pending` stays; from the second such failure the client
+   says the request is stuck and names the ways out: `find --unrated` to play meanwhile, or
+   `rating --start-over`.
+6. **A lost note.** The protocol treats `409 note_spent`, `409 note_expired` and `401 bad_note` as a lost
+   note "when no request of its own with that note is waiting for an answer". Every request of this client
+   with a note is written to `pending` before it is sent, so the only request of its own that can hold the
+   note is one that carried the note the Seats file holds. When one of these codes answers the request in
+   flight, the client reads the Seats file again: if it still holds that note, no other request of its own
+   used it, and the note is lost. The client says so, and the next Ticket starts over with `"new"` at 1500.
+   If the file holds a newer note, another command of the phone (a second `chessfax` running at once)
+   used the note and kept its answer, so nothing is lost and the request goes again with the newer note.
+   The window this leaves is two commands at once where one has used the note and not yet written its
+   answer when the other reads the file; a retry would not close it, since the Relay answers the same
+   code again.
+
+`rating` shows the rating in whole points with a `?` while the deviation is above 110.00, and names each
+Game that has ended but is not counted yet. The client never computes a rating: only the Relay does.
+What each part of `src/rating.js` does:
+
+- `readNote`, `checkNote`: a note's fields, through `protocol/rating/note.js` (the reference code of
+  chessfax/protocol, used as it is), and the check of step 2, open Games included.
+- `dueForRenewal`: more than 90 days since the note's `day`.
+- `LOST`, `NOT_USED`: the answers that lose the note, and the answers that did not use it.
+- `ratingText`, `numbersText`, `outcomeText`: what the player reads.
+
+The note is a bearer value. The Seats file is readable by its owner only, but this client cannot keep it
+out of a backup of your home folder. A note restored from a backup has been used: it gets `note_spent`
+and the client starts over.
+
 ## Where your Seats are kept
 
-The Seats file holds each Game's id, its seat secret and its pin, and each Contact's secret and counter. A seat secret is the only proof
+The Seats file holds each Game's id, its seat secret and its pin, each Contact's secret and counter,
+and the rating note. A seat secret is the only proof
 that a Seat is yours, and the Relay cannot recover it. The file is
 `$XDG_STATE_HOME/chessfax/seats.json` (by default `~/.local/state/chessfax/seats.json`), or the path in
 `CHESSFAX_SEATS` or `--seats`.
@@ -124,10 +207,11 @@ Each file holds one concern. Read them in this order.
 
 | File | What it holds |
 |---|---|
-| `src/requests.js` | The 20 requests of v3: a fixed method and path each. The ids go in the JSON body. |
+| `src/requests.js` | The 20 requests of v3 and the three of v3.4's note: a fixed method and path each. The ids go in the JSON body. |
 | `src/transport.js` | Sends one request over HTTPS and turns an `error` answer, or any answer that is not 2xx, into a `RelayError` with its `code`. Refuses any path that is not in the table, refuses redirects, and times out after 30 seconds. |
 | `src/relay.js` | One function per request, with the body each takes. |
 | `src/contact.js` | Contacts: the Contact key, its check, the Diffie-Hellman secret, the invite ids, and what a read of the other Seat's offer changes. No I/O. |
+| `src/rating.js` | The rating note: reading and checking one, when to renew, the answers that lose it, and how a rating is shown. No I/O. |
 | `src/rules.js` | The rules of chess: legal Moves, SAN and UCI, the end of a Game, the canonical FEN and the digest. |
 | `src/game.js` | Replays a Game's entries, checks every Move, digest, end flag and Result, and builds the next entry: a Move, a draw offer or answer, a resignation, a `timeResult`. |
 | `src/referee.js` | The referee's three `422` refusals (protocol.md "v3.1"): how to recognise one, and the one line that tells the player. |
@@ -176,6 +260,9 @@ These rules are the ones a new client most often gets wrong:
 - **A `429 rate_limited` can come on any rate-limited request.** The limits are approximate
   (protocol.md "Rate limits are approximate"), so never count your own requests to predict the
   refusal. Wait the `Retry-After` seconds, then try again. The client reports the wait in its error.
+- **The rating note goes through a queue of one.** Write the request before you send it, send the same
+  request again after a lost answer before any other, and replace the note with the one each answer
+  carries. Never go back to an older note: it is spent.
 - **Check a Game in the Public Log with `POST /v3/log/entry`,** never with a whole-day read. Build the
   Log Entry from your own record of the Game, so the check also proves that the published Moves are
   the ones you played.
@@ -186,8 +273,11 @@ These rules are the ones a new client most often gets wrong:
 `public/chess.js` from [chessfax/relay](https://github.com/chessfax/relay), which is under
 AGPL-3.0-or-later and includes no code from any other chess library. There are two reasons. A second
 rules core, written apart from the Relay's, lets the protocol's vectors catch a mistake in either
-one. And whether `chess.js` is also offered under the MIT licence is a choice for its copyright
-holder, not for this client.
+one. And when this client was written, whether `chess.js` was also offered under the MIT licence was
+a choice for its copyright holder, not for this client. Since `v3.4.0-rc.1`, `protocol/` holds it as
+`rules/chess.js` under the MIT licence (`protocol/NOTICE`). The client still plays by its own rules, for
+the first reason. Only the fake relay uses `protocol/rules/chess.js`, for the time rule's Result of a
+rated Game.
 
 The tests check `src/rules.js` against `protocol/vectors/digest.json`, against published perft
 counts for five Positions, and against the protocol's rules conformance vectors (perft, legal Moves
@@ -226,6 +316,25 @@ npm test
 - `test/contact-flow.test.js` makes a Contact between two clients through a relay, in both orders of
   offer, checks that the Relay forgets both keys, then opens, finds, redeems and counts a Contact
   Invite, drops an off-curve key, handles a `400` from a 3.1 Relay, and checks that no secret is printed.
+- `test/rating-vectors.test.js` reads and verifies every valid note of `protocol/vectors/rating-v3.4.json`,
+  gives every refused note the Relay's code by the client's own check, holds `protocol/rating/glicko2.js`
+  to the Glicko-2 grid and Glickman's example, and replays every request scenario on the fake relay's
+  store of notes with the vectors' keys, token key and moments: each answer's code, token, `settled` and
+  note fields, and each retry's answer byte for byte.
+- `test/rating-flow.test.js` plays rated Games between clients on the fake relay with a shared clock:
+  two Games open at once, a settle after each, a settle that fails and is sent again, an unsettled Game
+  shown, a renewal after 91 days, a key rotation, a conduct point, a Ticket whose answer is lost after the
+  Matchmaker's step, a lost settle, an overdue note, a cancelled Ticket, a note restored from a backup
+  (`note_spent`), a key taken out (`bad_note`), `note_full`, `--unrated`, an unrated Opponent, a 3.2
+  relay, an expired rated Ticket settled and replaced by a new rated one, two commands of one phone at
+  once where one settles while the other opens a Ticket with the same note, a Ticket answer with no
+  `token`, the refusals that free `pending`, a request stuck after two refusals, and `--start-over`. It
+  also feeds the client answers whose note is not well formed, is signed by a kid the relay never listed
+  (the keys read again exactly once), has a bad signature under a listed kid (no read), or after a settle
+  or a renewal holds other tokens than the request leaves: each time the old note and `pending` stay, and
+  the request sent again gets the good answer. A key added within the hour is read once and kept. A
+  Ticket request sent again after its Ticket expired gets `waiting` with no `ticketExpiresAt`, one
+  `GET /v3/match`, `404`, and an unrated settle. No note, token or seat secret is printed.
 - `test/seats.test.js` checks two commands at once in one process, six processes at once, a stale
   lock, the write, the folder and owner checks, a damaged file, and `new` and `redeem` against the
   Seats file.
@@ -303,7 +412,7 @@ them:
 - **Pins.** `gameV` may be `"2.0"` or `"3.0"`, and a `"3.0"` Game is played as a `"2.0"` one.
   `version_mismatch` arises only on an append. The Matchmaker always pins `"2.0"`.
 - **Offer order.** `waitingTimeControls` lists each other Time Control once, by its oldest older
-  Ticket, with no hour grouping and no "nearest days first". Tickets never expire.
+  Ticket, with no hour grouping and no "nearest days first".
 - **Rate limits.** No `429` and no `Retry-After`.
 - **The byte limit.** It counts the bytes it reads. It does not read `Content-Length` first.
 - **The transport.** No HTTPS and no `426 upgrade_required`, no `PrivateToken`, no `4004` close.
@@ -311,6 +420,15 @@ them:
   AES-256-GCM under a key that can be replaced. A ticket fails only when a test calls
   `forgetTickets()` or after 60 seconds.
 - **Retention, Forgetting, redaction.** None.
+- **The store of notes.** `NoteStore` follows the model Relay of chessfax/protocol's
+  `scripts/rating-vectors.mjs`. Nothing in it is sealed or kept under a keyed hash, and nothing is ever
+  deleted: a use is found only until the used note's `day` + 181. The Matchmaker is never full, and keeps
+  every token it opened. A waiting Ticket expires 7 days after it opened, at the next request the fake
+  relay takes, which writes a rated Ticket's result then. Every Game with a
+  Move is judged, so a Game is unrated only when a Ticket had no note or the Game has no Move. The note
+  requests are not rate-limited, and no Analytics event is written.
+- **The time rule's Result.** A rated Game closed by `closeByTime()` takes its score from
+  `protocol/rules/chess.js`'s `timeResult`, whether or not a `timeResult` was appended.
 
 It also does things the protocol does not state:
 
@@ -321,7 +439,8 @@ It also does things the protocol does not state:
 - It chooses the colours of a pairing with one random byte.
 - It sends `presence` after every `ping`, and when either socket opens or closes.
 - It has test hooks no Relay has: `seal()`, `closeByTime()`, `forgetTickets()`, `dropSockets()`,
-  `refuseNext()` and `sendRaw()`.
+  `refuseNext()`, `sendRaw()`, `rotateNoteKey()`, `revokeNoteKey()` and `hangUpNextMatch()`.
+- With `ratings: false` it is a 3.2 Relay: it ignores `note`, and `/v3/note/` gets `404 not_found`.
 
 Its order of checks follows "Order of checks (v3)" for the requests it serves, except the rate limit
 (step 5), which it does not have. `test/fake-relay.test.js` checks the byte limit and the order of the
@@ -343,6 +462,8 @@ with the new tag's files and update `PROTOCOL_VERSION`.
   Relay closed the Game, which no answer gives a client.
 - It offers and answers no rematch. A Contact it makes has no name for the other player, only `c1`,
   `c2`, …, and it does not wait for an invite: `contacts` looks for one when you run it.
+- It keeps one rating note, for the Relay that issued it. A `find` on another relay is unrated.
+- It does not read `/health` before it sends a note. A Relay older than 3.4 ignores the note.
 - It keeps no pending entry between runs. If the answer to a Move is lost, run `show` to see whether
   the Relay stored it, and play the Move again if it did not.
 

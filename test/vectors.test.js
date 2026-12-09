@@ -51,9 +51,15 @@ const CALLS = {
   find: (r, b) => r.find(b),
 };
 
-test("the client's requests are exactly the vectors' method and path pairs", () => {
+// v3.4's requests under /v3/note/, from the table of protocol.md "Requests (v3.4)": requests-v3.json holds v3.0's only.
+const SPEC = readFileSync(new URL("../protocol/protocol.md", import.meta.url), "utf8");
+const NOTE_REQUESTS = [...SPEC.split("### Requests (v3.4)")[1].split("####")[0].matchAll(/^\| `(GET|POST) (\/v3\/note\/[a-z]+)` \|/gm)]
+  .map(([, method, path]) => `note_${path.split("/").at(-1)} ${method} ${path}`);
+
+test("the client's requests are exactly the vectors' method and path pairs, and v3.4's note requests", () => {
+  assert.equal(NOTE_REQUESTS.length, 3);
   const ours = Object.entries(REQUESTS).map(([name, r]) => `${name} ${r.method} ${r.path}`).sort();
-  const theirs = vectors.requests.map((r) => `${r.name} ${r.method} ${r.path}`).sort();
+  const theirs = [...vectors.requests.map((r) => `${r.name} ${r.method} ${r.path}`), ...NOTE_REQUESTS].sort();
   assert.deepEqual(ours, theirs);
 });
 
