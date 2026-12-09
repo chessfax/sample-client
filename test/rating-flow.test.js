@@ -30,18 +30,34 @@ async function relayFor(options = {}) {
 /**
  * A client on [relay]. Its fetch keeps every note and token an answer carries, to check that none is ever
  * printed, and loses the answer of the next request to a path in `lose` after the relay has taken it.
+ * `gate(path)` holds its next request to [path] before it reaches the relay, until `release()`;
+ * `rewrite.set(path, f)` passes the next answer's body from [path] through f. Two clients with the same
+ * [name] share one Seats file, as two commands of one phone run at once.
  */
 function client(relay, name) {
   const lines = [];
   const lose = new Set();
+  const gates = new Map();
+  const rewrite = new Map();
   const fetchImpl = async (url, init) => {
+    const path = new URL(url).pathname;
+    const held = gates.get(path);
+    if (held) {
+      gates.delete(path);
+      held.reach();
+      await held.released;
+    }
     const res = await fetch(url, init);
-    const text = await res.text();
+    let text = await res.text();
+    const change = rewrite.get(path);
+    if (change) {
+      rewrite.delete(path);
+      text = JSON.stringify(change(JSON.parse(text)));
+    }
     try {
       const body = JSON.parse(text);
       for (const value of [body.note, body.token, body.seatSecret]) if (typeof value === "string") secrets.add(value);
     } catch {}
-    const path = new URL(url).pathname;
     if (lose.delete(path)) throw new TypeError("fetch failed");
     return new Response(text, { status: res.status, headers: res.headers });
   };
@@ -54,7 +70,14 @@ function client(relay, name) {
   });
   ctx.matchPollMs = 10;
   const seats = () => loadSeats(ctx.seatsPath);
-  return { ctx, lines, lose, seats, note: () => readNote(seats().rating.note), text: () => lines.join("\n") };
+  const gate = (path) => {
+    let reach, release;
+    const reached = new Promise((resolve) => (reach = resolve));
+    const released = new Promise((resolve) => (release = resolve));
+    gates.set(path, { reach, released });
+    return { reached, release };
+  };
+  return { ctx, lines, lose, gate, rewrite, seats, note: () => readNote(seats().rating.note), text: () => lines.join("\n") };
 }
 
 /** Both clients find an opponent at [days] and are paired with each other: [white, black] with their Game names. */
@@ -242,6 +265,97 @@ test("the 3.2 flow: --unrated sends no note, an unrated opponent leaves the Game
     assert.deepEqual([who.seats().rating.note, who.seats().rating.pending], [null, null]);
     assert.equal(who.seats().games[0].rating, undefined);
   }
+});
+
+test("a rated Ticket that expired is settled unrated, and find opens a new rated Ticket", async () => {
+  const relay = await relayFor();
+  const a = client(relay, "oz");
+  await commands.find(a.ctx, { days: 3, wait: false });
+  const expired = a.seats().ticket.token;
+  assert.deepEqual(a.note().open, [expired]);
+
+  clock += 8 * DAY_MS;
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.match(a.text(), /The Ticket expired\. A new one is opened\./);
+  assert.match(a.text(), /counted a Ticket that ended unpaired \(unrated\)/, "the expired Ticket's token is settled");
+  const { ticket } = a.seats();
+  assert.ok(ticket.token && ticket.token !== expired, "the new Ticket is rated, with its own token");
+  assert.deepEqual(a.note().open, [ticket.token]);
+
+  const b = client(relay, "pia");
+  const game = await commands.find(b.ctx, { days: 3 });
+  assert.ok(game.rating, "the Game is rated");
+  const mine = await commands.find(a.ctx, { days: 3 });
+  assert.equal(mine.gameId, game.gameId);
+  assert.equal(mine.token, ticket.token);
+  assert.ok(mine.rating);
+});
+
+test("a refusal of the note by another command of the same phone is not a lost note", async () => {
+  const relay = await relayFor();
+  const x = client(relay, "rui");
+  const y = client(relay, "rui");
+  const b = client(relay, "sol");
+  const [white, black] = await pairUp(x, b, 1);
+  await act(white, "move", "e4");
+  await act(white.ctx === b.ctx ? white : black, "resign");
+
+  const yHeld = y.gate("/v3/note/settle");
+  relay.refuseNext("POST /v3/match", 409, "note_full");
+  const yRun = commands.find(y.ctx, { days: 3, wait: false });
+  await yHeld.reached;
+  assert.equal(x.seats().rating.pending.request, "settle", "y settles before its Ticket, and its settle waits");
+
+  const xHeld = x.gate("/v3/match");
+  relay.refuseNext("POST /v3/note/settle", 409, "game_not_over");
+  const xRun = commands.find(x.ctx, { days: 3, wait: false });
+  await xHeld.reached;
+  yHeld.release();
+  await yRun;
+  clock += 1;
+  xHeld.release();
+  await xRun;
+
+  for (const who of [x, y]) assert.doesNotMatch(who.text(), /was refused/);
+  assert.equal(x.seats().rating.history.filter((h) => h.lost).length, 0);
+  assert.equal(x.note().games, 1, "y's settle was kept");
+  assert.deepEqual(x.note().open, [x.seats().ticket.token], "one rated Ticket on the note");
+});
+
+test("a Ticket answer whose note lacks the token is not kept, and is sent again", async () => {
+  const relay = await relayFor();
+  const a = client(relay, "tam");
+  a.rewrite.set("/v3/match", ({ token, ...answer }) => answer);
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /not replaced/);
+  assert.equal(a.seats().rating.note, null);
+  assert.equal(a.seats().rating.pending.request, "match");
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.deepEqual(a.note().open, [a.seats().ticket.token]);
+  assert.equal(a.seats().rating.pending, null);
+});
+
+test("refusals that do not use the note free the queue, and a request refused again and again says it is stuck", async () => {
+  const relay = await relayFor();
+  const a = client(relay, "uma");
+  await commands.find(a.ctx, { days: 3, wait: false });
+  await commands.cancelFind(a.ctx);
+  const note = a.seats().rating.note;
+  for (const [status, code] of [[405, "method_not_allowed"], [413, "body_too_large"], [426, "upgrade_required"]]) {
+    relay.refuseNext("POST /v3/match", status, code);
+    await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), new RegExp(code));
+    assert.equal(a.seats().rating.pending, null, `${code} did not use the note`);
+    assert.equal(a.seats().rating.note, note);
+    await commands.cancelFind(a.ctx);
+  }
+
+  relay.refuseNext("POST /v3/match", 403, "forbidden");
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /403 forbidden/);
+  assert.equal(a.seats().rating.pending.request, "match", "an unknown refusal may have used the note: it stays");
+  relay.refuseNext("POST /v3/match", 403, "forbidden");
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /stuck.*chessfax find --unrated.*chessfax rating --start-over/s);
+  await commands.rating(a.ctx, { startOver: true });
+  assert.deepEqual([a.seats().rating.note, a.seats().rating.pending], [null, null]);
+  assert.match(a.lines.at(-1), /^You started over: your rating starts again at 1500/);
 });
 
 test("no note, token or seat secret is ever printed", () => {

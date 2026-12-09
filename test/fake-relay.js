@@ -501,6 +501,15 @@ export async function startFakeRelay({ now = () => Date.now(), ratings = true } 
   // The Matchmaker's keyed hashes of the tokens it opened a Ticket with, here the tokens in hex.
   const openedTokens = new Set();
 
+  /** A waiting Ticket expires 7 days after it opened, and a rated one gets its result (`unrated`) then. */
+  function expireTickets() {
+    for (const ticket of waitingTickets.filter((t) => now() >= t.openedAt + 7 * DAY_MS)) {
+      waitingTickets.splice(waitingTickets.indexOf(ticket), 1);
+      tickets.delete(ticket.key);
+      if (ticket.token) notes?.write(ticket.token, { outcome: "unrated" });
+    }
+  }
+
   const contactId = (id) => {
     if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) refuse(400, "bad_request");
     return id;
@@ -725,6 +734,7 @@ export async function startFakeRelay({ now = () => Date.now(), ratings = true } 
         refuse(...injected);
       }
       if (bytes.length > 4096) refuse(413, "body_too_large");
+      expireTickets();
       let body = null;
       if (req.method === "POST") {
         try {

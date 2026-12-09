@@ -36,6 +36,15 @@ test("every valid note reads with its fields, its tokens in ascending order, and
   }
 });
 
+test("an answer's note must hold exactly the open Games its request leaves", async () => {
+  const v = vectors.valid.find((x) => x.fields.open.length >= 2);
+  const { open } = readNote(v.text);
+  assert.deepEqual((await checkNote(v.text, PUBLISHED, { open: [...open].reverse() })).open, open);
+  for (const wrong of [open.slice(1), [...open, open[0].replace(/^./, (c) => (c === "A" ? "B" : "A"))], [...open.slice(1), undefined]]) {
+    await assert.rejects(checkNote(v.text, PUBLISHED, { open: wrong }), /open Games are not the ones the request leaves/);
+  }
+});
+
 test("every refused note gets the Relay's code from the client's own check", async () => {
   assert.equal(vectors.refused.length, 18);
   for (const r of vectors.refused) assert.equal(await verdict(r.text), r.relay, r.name);
