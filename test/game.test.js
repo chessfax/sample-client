@@ -134,7 +134,7 @@ test("cancel-find answers with the Game when the Matchmaker paired the Ticket fi
   await commands.find(b.ctx, { days: 7, wait: false });
   const game = await commands.cancelFind(a.ctx);
   assert.equal(game.name, "1");
-  assert.match(a.last(), /^Matched/);
+  assert.match(a.lines.join("\n"), /^Matched\. Game 1/m);
 });
 
 test("an Invite Code is cancelled before anyone redeems it", async () => {

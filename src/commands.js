@@ -18,12 +18,14 @@ import { follow } from "./live.js";
 import { boardText } from "./rules.js";
 import { isRefusal, refusalLine } from "./referee.js";
 import { makeKeyPair, theirOffer, onRead, derive, inviteId } from "./contact.js";
+import { readNote, checkNote, dueForRenewal, dayOf, ratingText, numbersText, outcomeText, plural, LOST, NOT_USED, PROVISIONAL_ABOVE } from "./rating.js";
 
 const SYNC_BATCH = 5;
 const MATCH_POLL_MS = 5_000;
+const KEYS_CACHE_MS = 3_600_000;
 
-export function context({ seatsPath, relay, out = console.log, fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket }) {
-  return { seatsPath, defaultRelay: relay, out, relayFor: (base) => relayClient(base, fetchImpl), WebSocketImpl };
+export function context({ seatsPath, relay, out = console.log, fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket, now = Date.now }) {
+  return { seatsPath, defaultRelay: relay, out, relayFor: (base) => relayClient(base, fetchImpl), WebSocketImpl, now, noteKeys: new Map() };
 }
 
 const timeControlOf = (days) => {
@@ -122,14 +124,20 @@ export async function cancelInvite(ctx, { name }) {
   ctx.out(`Game ${name} cancelled.`);
 }
 
-/** Find an opponent: opens a Ticket and, unless [wait] is false, reads it until it is matched. */
-export async function find(ctx, { days = 3, wait = true }) {
+/**
+ * Find an opponent: opens a Ticket and, unless [wait] is false, reads it until it is matched. The Ticket
+ * is rated (it carries the rating note, or "new") unless [rated] is false.
+ */
+export async function find(ctx, { days = 3, wait = true, rated = true }) {
+  if (rated) await keepNote(ctx);
   const ticket = await updateSeats(ctx.seatsPath, (seats) => {
-    seats.ticket ??= { relay: ctx.defaultRelay, seatSecret: newSeatSecret(), timeControl: timeControlOf(days) };
+    seats.ticket ??= { relay: ctx.defaultRelay, seatSecret: newSeatSecret(), timeControl: timeControlOf(days), ...(rated ? {} : { unrated: true }) };
     return seats.ticket;
   });
   const relay = ctx.relayFor(ticket.relay);
-  let answer = await relay.openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
+  let answer = !ticket.unrated && ticket.token === undefined
+    ? await openRated(ctx, ticket)
+    : await relay.openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
   if (answer.status === "waiting") {
     ctx.out("Waiting for an opponent on the same Time Control…");
     const others = answer.waitingTimeControls ?? [];
@@ -143,18 +151,26 @@ export async function find(ctx, { days = 3, wait = true }) {
   return takeMatch(ctx, ticket, answer);
 }
 
-/** Saves the Game a Ticket was matched to, on a fresh read of the Seats file, and closes the Ticket. */
+/**
+ * Saves the Game a Ticket was matched to, on a fresh read of the Seats file, and closes the Ticket. The
+ * Game keeps the Ticket's token and the `rating` the answer carries.
+ */
 async function takeMatch(ctx, ticket, matched) {
   const game = await updateSeats(ctx.seatsPath, (seats) => {
+    const { token } = seats.ticket?.seatSecret === ticket.seatSecret ? seats.ticket : ticket;
     if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
     return addGame(seats, {
       relay: ticket.relay, gameId: matched.gameId, seatSecret: ticket.seatSecret, side: matched.side,
-      v: matched.v, timeControl: matched.timeControl,
+      v: matched.v, timeControl: matched.timeControl, ...(token ? { token } : {}), ...(matched.rating ? { rating: matched.rating } : {}),
     });
   });
   ctx.out(`Matched. Game ${game.name}: you play ${game.side}.`);
+  if (game.rating) ctx.out(`Rated Game. Your opponent: ${numbersText(game.rating[otherSide(game.side)])}.`);
+  else if (game.token) ctx.out("Unrated Game: your opponent's Ticket had no rating note.");
   return game;
 }
+
+const otherSide = (side) => (side === "white" ? "black" : "white");
 
 /**
  * Switches the waiting Ticket to [days], where an older Ticket waits ("Switching Time Control"): the
@@ -180,6 +196,7 @@ export async function switchFind(ctx, { days }) {
     if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
   });
   ctx.out("The Ticket expired. Run find again.");
+  await keepNoteAfter(ctx);
   return null;
 }
 
@@ -187,6 +204,7 @@ const daysText = (days) => (days === 1 ? "1 day" : `${days} days`);
 
 /** Cancels the waiting Ticket, or takes the Game when the Matchmaker paired it first. */
 export async function cancelFind(ctx) {
+  await keepNote(ctx);
   const { ticket } = loadSeats(ctx.seatsPath);
   if (!ticket) {
     ctx.out("No Find an opponent in progress.");
@@ -202,6 +220,7 @@ export async function cancelFind(ctx) {
     if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket = null;
   });
   ctx.out("Find an opponent cancelled.");
+  await keepNoteAfter(ctx);
   return null;
 }
 
@@ -218,6 +237,7 @@ async function readGames(ctx, games) {
         const state = result.ok ? readSafely(result.game) : { error: result.error };
         states.set(group[j], state);
         if (state.entries) await takeContactKey(ctx, group[j], state);
+        if (state.status === "closed" && group[j].token && !group[j].over) await markOver(ctx, group[j]);
       }
     }
   }
@@ -314,10 +334,11 @@ export const summary = (state) => {
 /** Lists the Seats in the file with each Game's state. Prints no secret and no id. */
 export async function games(ctx) {
   const seats = loadSeats(ctx.seatsPath);
-  if (seats.ticket) ctx.out(`Find an opponent: waiting (days ${seats.ticket.timeControl.days})`);
+  if (seats.ticket) ctx.out(`Find an opponent: waiting (days ${seats.ticket.timeControl.days}${seats.ticket.token ? ", rated" : ""})`);
   if (seats.games.length === 0) ctx.out("No Games. Start one with: chessfax new");
   const states = await appendTimeResults(ctx, await readGames(ctx, seats.games));
-  for (const game of seats.games) ctx.out(`${game.name}  ${game.side.padEnd(5)}  ${summary(states.get(game))}`);
+  for (const game of seats.games) ctx.out(`${game.name}  ${game.side.padEnd(5)}  ${summary(states.get(game))}${game.rating ? ", rated" : ""}`);
+  await keepNoteAfter(ctx);
   return states;
 }
 
@@ -325,6 +346,8 @@ export async function show(ctx, { name }) {
   const game = findGame(loadSeats(ctx.seatsPath), name);
   const state = await readOne(ctx, game, { settle: true });
   printGame(ctx, game, state);
+  if (game.rating) ctx.out(`Rated: white ${numbersText(game.rating.white)}, black ${numbersText(game.rating.black)}.`);
+  await keepNoteAfter(ctx);
   return state;
 }
 
@@ -362,6 +385,7 @@ export async function act(ctx, { name, action, text }) {
   }
   const after = await readOne(ctx, game);
   ctx.out(`Game ${name}: ${summary(after)}`);
+  await keepNoteAfter(ctx);
   return after;
 }
 
@@ -390,7 +414,7 @@ export async function play(ctx, { name, input = null, signal }) {
     }
   });
   let presence = null;
-  return follow({
+  const state = await follow({
     relay: ctx.relayFor(game.relay),
     seat: seatOf(game),
     readGame: readAndPrint,
@@ -405,6 +429,8 @@ export async function play(ctx, { name, input = null, signal }) {
     WebSocketImpl: ctx.WebSocketImpl,
     timing: ctx.liveTiming,
   });
+  await keepNoteAfter(ctx);
+  return state;
 }
 
 /** Checks a finished Game in the Public Log. */
@@ -621,4 +647,227 @@ export async function deleteContact(ctx, { name }) {
     seats.contacts = seats.contacts.filter((c) => c.name !== name);
   });
   ctx.out(`Contact ${name} deleted.`);
+}
+
+// ---- Ratings (protocol.md "v3.4"; src/rating.js reads and checks the note) ----
+//
+// The Seats file keeps one note for one Relay, in `rating`: { relay, note, pending, history }. Every request
+// that carries the note goes through one queue of one: `pending` is written before the request is first
+// sent, and the same request is sent again until it gets an answer, before any other. A Ticket keeps its
+// `token`, and so does the Game it becomes, with the `rating` object of the matched answer and `over` once a
+// read finds it closed. A settle is due as soon as a token's Game is over or its Ticket has ended.
+
+const NEW_RATING = (relay) => ({ relay, note: null, pending: null, history: [] });
+const samePending = (a, b) => Boolean(a && b) && a.request === b.request && a.note === b.note && a.seatSecret === b.seatSecret;
+
+/** The Relay's note keys, read with `GET /v3/note/keys` and kept for an hour (protocol.md "Note keys"). */
+async function noteKeys(ctx, relay, { fresh = false } = {}) {
+  const cached = ctx.noteKeys.get(relay.base);
+  if (!fresh && cached && ctx.now() - cached.at < KEYS_CACHE_MS) return cached.keys;
+  const { keys } = await relay.noteKeys();
+  ctx.noteKeys.set(relay.base, { at: ctx.now(), keys });
+  return keys;
+}
+
+/** Checks an answer's note under the published keys, read again once in case a key was added within the hour. */
+async function checkAnswerNote(ctx, relay, text, expect) {
+  try {
+    return await checkNote(text, await noteKeys(ctx, relay), expect);
+  } catch {
+    return checkNote(text, await noteKeys(ctx, relay, { fresh: true }), expect);
+  }
+}
+
+/** Changes `rating` only while [pending] is still the request in flight: another command may have kept its answer first. */
+const ifStillPending = (ctx, pending, change) =>
+  updateSeats(ctx.seatsPath, (seats) => (samePending(seats.rating?.pending, pending) ? change(seats) : undefined));
+
+/**
+ * Sends the request in flight (`rating.pending`) and keeps what its answer carries. The note in the answer
+ * is checked against the Relay's published keys first, then written over the old one in the same write that
+ * clears `pending`. A refusal that did not use the note clears `pending` and comes back as { refused }; so
+ * does a lost note, which is dropped (protocol.md "What the phone does with this (v3.4)"). Any other
+ * failure, a lost answer included, leaves `pending` to be sent again. Returns null when nothing is in flight.
+ */
+async function sendPending(ctx) {
+  const { rating } = loadSeats(ctx.seatsPath);
+  const pending = rating?.pending;
+  if (!pending) return null;
+  const relay = ctx.relayFor(rating.relay);
+  let answer;
+  try {
+    if (pending.request === "match") answer = await relay.openTicket({ timeControl: pending.timeControl, seatSecret: pending.seatSecret, note: pending.note });
+    else if (pending.request === "settle") answer = await relay.settleNote({ note: pending.note });
+    else answer = await relay.renewNote({ note: pending.note });
+  } catch (error) {
+    if (LOST.has(error.code)) {
+      await ifStillPending(ctx, pending, (seats) => {
+        Object.assign(seats.rating, { note: null, pending: null });
+        seats.rating.history.push({ day: dayText(ctx), lost: error.code });
+      });
+      ctx.out(`Your rating note was refused (${error.code}). Your rating starts again at 1500 with your next Find an opponent.`);
+      return { refused: error };
+    }
+    if (!NOT_USED.has(error.code) && error.code !== "not_found") throw error;
+    await ifStillPending(ctx, pending, (seats) => {
+      seats.rating.pending = null;
+    });
+    return { refused: error };
+  }
+  if (answer.note === undefined) {
+    // A Relay older than 3.4, or a Ticket that an earlier request opened without a note: the note was not used.
+    await ifStillPending(ctx, pending, (seats) => {
+      seats.rating.pending = null;
+      if (seats.ticket?.seatSecret === pending.seatSecret) seats.ticket.unrated = true;
+    });
+    if (pending.request === "match") ctx.out("The relay answered without a rating note: this Ticket is unrated.");
+    return answer;
+  }
+  const note = await checkAnswerNote(ctx, relay, answer.note, pending.request === "match" ? { token: answer.token } : {});
+  const settled = await ifStillPending(ctx, pending, (seats) => {
+    Object.assign(seats.rating, { note: answer.note, pending: null });
+    const numbers = { day: note.day, rating: note.rating, deviation: note.deviation, games: note.games, conduct: note.conduct };
+    if (pending.note === "new") seats.rating.history.push({ ...numbers, first: true });
+    if (pending.request === "match" && seats.ticket?.seatSecret === pending.seatSecret) seats.ticket.token = answer.token;
+    if (pending.request !== "settle") return null;
+    const entries = answer.settled.map(({ token, ...entry }) => {
+      const game = seats.games.find((g) => g.token === token);
+      if (game) game.settled = entry;
+      return { game: game?.name ?? null, ...entry };
+    });
+    seats.rating.history.push({ ...numbers, settled: entries });
+    return entries;
+  });
+  if (settled) ctx.out(`Rating ${ratingText(note)}: counted ${settled.map(settledText).join(", ")}.`);
+  return answer;
+}
+
+const dayText = (ctx) => new Date(dayOf(ctx.now()) * 86_400_000).toISOString().slice(0, 10);
+const settledText = (entry) => `${entry.game === null ? "a Ticket that ended unpaired" : `Game ${entry.game}`} (${outcomeText(entry)})`;
+
+/** Writes [pending] as the request in flight, unless one already is, and returns the one in flight. */
+const queue = (ctx, make) =>
+  updateSeats(ctx.seatsPath, (seats) => {
+    if (seats.rating?.pending) return seats.rating.pending;
+    const pending = make(seats);
+    if (pending) seats.rating.pending = pending;
+    return pending;
+  });
+
+/** The tokens of the note whose Game is over, or whose Ticket has ended unpaired: a settle takes them in. */
+function dueTokens(seats) {
+  if (!seats.rating?.note) return [];
+  return readNote(seats.rating.note).open.filter((token) => {
+    const game = seats.games.find((g) => g.token === token);
+    return game ? Boolean(game.over) : seats.ticket?.token !== token;
+  });
+}
+
+/** Settles the note when a token is due, or always with [force]. True when the note took in a result. */
+async function settle(ctx, { force = false } = {}) {
+  const pending = await queue(ctx, (seats) => (seats.rating?.note && (force || dueTokens(seats).length > 0) ? { request: "settle", note: seats.rating.note } : null));
+  if (pending?.request !== "settle") return false;
+  const out = await sendPending(ctx);
+  return Boolean(out && !out.refused);
+}
+
+/** Renews a note more than 90 days old. A note with a result over 30 days old is settled instead, which renews it too. */
+async function renew(ctx) {
+  const pending = await queue(ctx, (seats) =>
+    seats.rating?.note && dueForRenewal(readNote(seats.rating.note), dayOf(ctx.now())) ? { request: "renew", note: seats.rating.note } : null);
+  if (pending?.request !== "renew") return;
+  const out = await sendPending(ctx);
+  if (out?.refused?.code === "note_overdue") await settle(ctx, { force: true });
+  else if (out && !out.refused) ctx.out("Your rating note is renewed.");
+}
+
+/** Marks a Game with a token over, the first time a read finds it closed: its result is due for a settle. */
+async function markOver(ctx, game) {
+  game.over = true;
+  await updateSeats(ctx.seatsPath, (seats) => {
+    const saved = seats.games.find((g) => g.gameId === game.gameId && g.relay === game.relay);
+    if (saved) saved.over = true;
+  });
+}
+
+/** What the phone does with its note at every command: the request in flight first, then a settle when one is due, else a renewal when one is due. */
+export async function keepNote(ctx) {
+  const { rating } = loadSeats(ctx.seatsPath);
+  if (!rating?.note && !rating?.pending) return;
+  await sendPending(ctx);
+  if (!(await settle(ctx))) await renew(ctx);
+}
+
+/**
+ * keepNote at the end of a command that did its own work first: a failure is one line, not the command's
+ * error. The request in flight stays written and goes again with the next command.
+ */
+async function keepNoteAfter(ctx) {
+  try {
+    await keepNote(ctx);
+  } catch (error) {
+    (ctx.notice ?? ctx.out)(`Rating note: ${error.message}. It is sent again with your next command.`);
+  }
+}
+
+/**
+ * Opens [ticket] with the note, or "new" when there is none. A note that is overdue, or that holds 5 open
+ * Games, is settled and the Ticket tried again; a lost note starts over with "new". A note kept for another
+ * Relay leaves this Ticket unrated.
+ */
+async function openRated(ctx, ticket) {
+  for (let tries = 0; tries < 4; tries++) {
+    const pending = await queue(ctx, (seats) => {
+      if (seats.rating && seats.rating.relay !== ticket.relay) return null;
+      seats.rating ??= NEW_RATING(ticket.relay);
+      return { request: "match", note: seats.rating.note ?? "new", seatSecret: ticket.seatSecret, timeControl: ticket.timeControl };
+    });
+    if (pending === null) {
+      await updateSeats(ctx.seatsPath, (seats) => {
+        if (seats.ticket?.seatSecret === ticket.seatSecret) seats.ticket.unrated = true;
+      });
+      ctx.out("Your rating note is kept for another relay: this Ticket is unrated.");
+      return ctx.relayFor(ticket.relay).openTicket({ timeControl: ticket.timeControl, seatSecret: ticket.seatSecret });
+    }
+    const out = await sendPending(ctx);
+    if (pending.request !== "match" || pending.seatSecret !== ticket.seatSecret) continue;
+    if (!out.refused) return out;
+    const { code } = out.refused;
+    if (LOST.has(code)) continue;
+    if (code === "note_overdue" && (await settle(ctx, { force: true }))) continue;
+    if (code === "note_full") {
+      if (await settle(ctx, { force: true })) continue;
+      throw new Error("Your rating note holds 5 open Games, the most one note holds. Finish one first, or play unrated: chessfax find --unrated");
+    }
+    throw out.refused;
+  }
+  throw new Error("the relay refused every try to open a rated Ticket");
+}
+
+/** Shows the player's own rating from the note, after keeping the note up to date. */
+export async function rating(ctx) {
+  await keepNoteAfter(ctx);
+  const seats = loadSeats(ctx.seatsPath);
+  const kept = seats.rating;
+  if (!kept?.note) {
+    const lost = kept?.history.at(-1)?.lost;
+    ctx.out(lost
+      ? `Your rating note was refused (${lost}). Your rating starts again at 1500 with your next Find an opponent.`
+      : "No rating yet. Find an opponent to get one: chessfax find");
+    return null;
+  }
+  const note = readNote(kept.note);
+  const unsettled = seats.games.filter((g) => g.over && note.open.includes(g.token));
+  ctx.out(`Rating ${numbersText(note, unsettled.length > 0)}.`);
+  if (note.deviation > PROVISIONAL_ABOVE) ctx.out('"?": provisional while the deviation is above 110. Your next Games move it quickly.');
+  for (const game of unsettled) ctx.out(`Game ${game.name} has ended. Your rating does not count it yet.`);
+  if (note.open.length > unsettled.length) ctx.out(`${plural(note.open.length - unsettled.length, "rated Game")} or Ticket open on this note.`);
+  for (const entry of kept.history.slice(-5)) ctx.out(historyLine(entry));
+  return note;
+}
+
+function historyLine(entry) {
+  if (entry.lost) return `${entry.day}  note refused (${entry.lost}): started again at 1500`;
+  if (entry.first) return `${entry.day}  first note: ${ratingText(entry)}`;
+  return `${entry.day}  ${ratingText(entry)} after ${entry.settled.map(settledText).join(", ")}`;
 }

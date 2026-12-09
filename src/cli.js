@@ -16,9 +16,11 @@ const HELP = `Usage: chessfax [--relay URL] [--seats FILE] <command>
                                N is 1, 3 or 7 days per Move (default white, 3).
   redeem <CODE>                Take the other Seat of a Game with an Invite Code.
   cancel <GAME>                Cancel your Invite Code before anyone redeems it.
-  find [--days N] [--no-wait]  Find an opponent on the same Time Control.
+  find [--days N] [--no-wait] [--unrated]
+                               Find an opponent on the same Time Control. Rated unless --unrated.
   switch-find --days N         Switch the waiting Ticket to a Time Control where someone waited longer.
   cancel-find                  Stop looking for an opponent.
+  rating                       Your rating, from the note the Relay signs; "?" while provisional.
   games                        Your Games and their state.
   show <GAME>                  The board, the Moves and whose turn it is.
   move <GAME> <MOVE>           Play a Move, in SAN (Nf3, exd5, O-O, e8=Q) or UCI (g1f3).
@@ -38,7 +40,8 @@ const HELP = `Usage: chessfax [--relay URL] [--seats FILE] <command>
 
 GAME is the short name that new, redeem and find print (1, 2, …). CONTACT is c1, c2, …
 The Relay defaults to ${COMMONS}. Seats are kept in ${defaultSeatsPath()}
-(or $CHESSFAX_SEATS), readable by you only. No command prints a seat secret.`;
+(or $CHESSFAX_SEATS), readable by you only, with your rating note.
+No command prints a seat secret or the note.`;
 
 const OPTIONS = {
   relay: { type: "string" },
@@ -46,6 +49,7 @@ const OPTIONS = {
   side: { type: "string", default: "white" },
   days: { type: "string", default: "3" },
   "no-wait": { type: "boolean", default: false },
+  unrated: { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
 };
 
@@ -77,9 +81,10 @@ async function main(argv) {
       return commands.newGame(ctx, { side: values.side, days });
     case "redeem": need(1, "redeem <CODE>"); return commands.redeem(ctx, { code: args[0] });
     case "cancel": need(1, "cancel <GAME>"); return commands.cancelInvite(ctx, { name: args[0] });
-    case "find": return commands.find(ctx, { days, wait: !values["no-wait"] });
+    case "find": return commands.find(ctx, { days, wait: !values["no-wait"], rated: !values.unrated });
     case "switch-find": return commands.switchFind(ctx, { days });
     case "cancel-find": return commands.cancelFind(ctx);
+    case "rating": return commands.rating(ctx);
     case "games": return commands.games(ctx);
     case "show": need(1, "show <GAME>"); return commands.show(ctx, { name: args[0] });
     case "move": need(2, "move <GAME> <MOVE>"); return commands.act(ctx, { name: args[0], action: "move", text: args[1] });
