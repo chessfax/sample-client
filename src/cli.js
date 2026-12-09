@@ -20,7 +20,8 @@ const HELP = `Usage: chessfax [--relay URL] [--seats FILE] <command>
                                Find an opponent on the same Time Control. Rated unless --unrated.
   switch-find --days N         Switch the waiting Ticket to a Time Control where someone waited longer.
   cancel-find                  Stop looking for an opponent.
-  rating                       Your rating, from the note the Relay signs; "?" while provisional.
+  rating [--start-over]        Your rating, from the note the Relay signs; "?" while provisional.
+                               --start-over drops the note: the next rated Ticket starts at 1500.
   games                        Your Games and their state.
   show <GAME>                  The board, the Moves and whose turn it is.
   move <GAME> <MOVE>           Play a Move, in SAN (Nf3, exd5, O-O, e8=Q) or UCI (g1f3).
@@ -50,6 +51,7 @@ const OPTIONS = {
   days: { type: "string", default: "3" },
   "no-wait": { type: "boolean", default: false },
   unrated: { type: "boolean", default: false },
+  "start-over": { type: "boolean", default: false },
   help: { type: "boolean", short: "h", default: false },
 };
 
@@ -84,7 +86,7 @@ async function main(argv) {
     case "find": return commands.find(ctx, { days, wait: !values["no-wait"], rated: !values.unrated });
     case "switch-find": return commands.switchFind(ctx, { days });
     case "cancel-find": return commands.cancelFind(ctx);
-    case "rating": return commands.rating(ctx);
+    case "rating": return commands.rating(ctx, { startOver: values["start-over"] });
     case "games": return commands.games(ctx);
     case "show": need(1, "show <GAME>"); return commands.show(ctx, { name: args[0] });
     case "move": need(2, "move <GAME> <MOVE>"); return commands.act(ctx, { name: args[0], action: "move", text: args[1] });

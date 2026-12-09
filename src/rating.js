@@ -14,7 +14,10 @@ export const LOST = new Set(["bad_note", "note_spent", "note_expired"]);
  * The answers to a request with a note that did not use it: the phone keeps its note and the request is
  * done. Any other answer (a 5xx, no answer at all) may have used it, so the same request is sent again.
  */
-export const NOT_USED = new Set(["bad_request", "note_full", "note_overdue", "game_not_over", "rate_limited", "matchmaker_full", "unsupported_time_control", "unsupported_version"]);
+export const NOT_USED = new Set([
+  "bad_request", "body_too_large", "method_not_allowed", "upgrade_required", "note_full", "note_overdue", "game_not_over",
+  "rate_limited", "matchmaker_full", "unsupported_time_control", "unsupported_version",
+]);
 
 export const dayOf = (ms) => Math.floor(ms / 86_400_000);
 
@@ -27,10 +30,11 @@ export function readNote(text) {
 
 /**
  * Checks a note the Relay answered before the phone keeps it: well formed, its `kid` one of [keys]
- * (the `keys` of `GET /v3/note/keys`), its signature good under that key, and, for the answer that opened a
- * Ticket, holding that Ticket's [token]. Returns its fields, or throws.
+ * (the `keys` of `GET /v3/note/keys`), its signature good under that key, and, when [open] is given,
+ * holding exactly those tokens: the presented note's, plus the Ticket's token after a Ticket, less the
+ * settled ones after a settle. Returns its fields, or throws.
  */
-export async function checkNote(text, keys, { token } = {}) {
+export async function checkNote(text, keys, { open } = {}) {
   const decoded = decode(text);
   if (decoded.error) throw new Error(`the relay answered a rating note that is not well formed (${decoded.error})`);
   const key = keys.find((k) => k.kid === decoded.note.kid);
@@ -39,8 +43,15 @@ export async function checkNote(text, keys, { token } = {}) {
     throw new Error("the relay answered a rating note that its published keys do not sign; your note was not replaced");
   }
   const note = readNote(text);
-  if (token !== undefined && !note.open.includes(token)) throw new Error("the relay answered a rating note without the Ticket's token; your note was not replaced");
+  if (open !== undefined && !sameTokens(note.open, open)) {
+    throw new Error("the relay answered a rating note whose open Games are not the ones the request leaves; your note was not replaced");
+  }
   return note;
+}
+
+function sameTokens(a, b) {
+  const [x, y] = [[...a].sort(), [...b].sort()];
+  return x.length === y.length && x.every((t, i) => t === y[i]);
 }
 
 /** Whether [note] (fields from readNote) is more than 90 days old on [day] (days since 1970-01-01). */

@@ -108,6 +108,7 @@ can never be shown again to undo a loss.
 bin/chessfax.js find                  # a rated Ticket: sends the note, or "new" for a first one
 bin/chessfax.js find --unrated        # sends no note: the Game is unrated, as in 3.2
 bin/chessfax.js rating                # your rating, "?" while provisional, and what is not counted yet
+bin/chessfax.js rating --start-over   # drop the note: the next rated Ticket starts again at 1500
 ```
 
 When `find` is matched it prints the Opponent's numbers from the answer's `rating`: rating, deviation,
@@ -122,27 +123,48 @@ the Game it becomes, with the matched `rating`. In this order:
 1. **One request at a time.** A request that carries the note (`POST /v3/match`, `POST /v3/note/settle`,
    `POST /v3/note/renew`) is written to `pending` before it is first sent. Until it has an answer, every
    command sends that same request again before any other. The Relay answers a retry with its stored
-   answer, so a lost answer loses nothing.
+   answer, so a lost answer loses nothing. Once a rated Ticket has its token, `find` reads it with
+   `GET /v3/match` and never sends a `POST` without the note for it, which would open an unrated Ticket in
+   place of an expired one.
 2. **Check, then replace.** The note in an answer is checked before it is kept: well formed, signed under a
    key of `GET /v3/note/keys` (read once an hour, and again when a note names a key the client has not
-   seen), and, after a Ticket opens, holding that Ticket's token. One write then replaces the note and
-   clears `pending`. A note that fails the check is not kept, and `pending` stays.
+   seen), and holding exactly the open Games the request leaves: the presented note's tokens, plus the
+   Ticket's `token` after a Ticket (an answer with a note and no `token` fails), less the settled tokens
+   after a settle, the same after a renewal. One write then replaces the note and clears `pending`, as long
+   as the Seats file still holds the note the request carried (another command of the phone may have kept
+   an answer for it first). A note that fails the check is not kept, and `pending` stays.
 3. **Settle as soon as something ends.** When a read finds a Game with a token closed, or a Ticket with a
    token ends unpaired (`cancel-find`, an expired Ticket), the next settle takes in every result the Relay
-   has written, in the Relay's order. `games`, `show`, a Move and `play` settle at their end.
+   has written, in the Relay's order. When `find` finds its rated Ticket expired (`404 ticket_not_found`),
+   it forgets the Ticket, settles its token, and opens a new rated Ticket. `games`, `show`, a Move and `play` settle at their end.
 4. **Renew after 90 days.** A note more than 90 days old is renewed, so it does not expire at 180.
 5. **The refusals.** `409 note_overdue` (a result unsettled for 30 days) and `409 note_full` (5 open
-   Games) on a Ticket: settle, then open the Ticket again. `409 note_spent`, `409 note_expired` and
-   `401 bad_note`: the note is lost. The client says so, and the next Ticket starts over with `"new"` at
-   1500. `409 game_not_over` on a settle: nothing has ended yet. An answer with no `note` (a Relay older
-   than 3.4) leaves the note unused and the Ticket unrated.
+   Games) on a Ticket: settle, then open the Ticket again. `409 game_not_over` on a settle: nothing has
+   ended yet. These and the refusals that come before the note is read (`400 bad_request`,
+   `405 method_not_allowed`, `413 body_too_large`, `426 upgrade_required`, `429`, an unsupported version or
+   Time Control) did not use the note: `pending` is cleared and the note kept. An answer with no `note` (a
+   Relay older than 3.4) leaves the note unused and the Ticket unrated. Any other `4xx`, or an answer whose
+   note fails step 2, may have used the note, so `pending` stays; from the second such failure the client
+   says the request is stuck and names the ways out: `find --unrated` to play meanwhile, or
+   `rating --start-over`.
+6. **A lost note.** The protocol treats `409 note_spent`, `409 note_expired` and `401 bad_note` as a lost
+   note "when no request of its own with that note is waiting for an answer". Every request of this client
+   with a note is written to `pending` before it is sent, so the only request of its own that can hold the
+   note is one that carried the note the Seats file holds. When one of these codes answers the request in
+   flight, the client reads the Seats file again: if it still holds that note, no other request of its own
+   used it, and the note is lost. The client says so, and the next Ticket starts over with `"new"` at 1500.
+   If the file holds a newer note, another command of the phone (a second `chessfax` running at once)
+   used the note and kept its answer, so nothing is lost and the request goes again with the newer note.
+   The window this leaves is two commands at once where one has used the note and not yet written its
+   answer when the other reads the file; a retry would not close it, since the Relay answers the same
+   code again.
 
 `rating` shows the rating in whole points with a `?` while the deviation is above 110.00, and names each
 Game that has ended but is not counted yet. The client never computes a rating: only the Relay does.
 What each part of `src/rating.js` does:
 
 - `readNote`, `checkNote`: a note's fields, through `protocol/rating/note.js` (the reference code of
-  chessfax/protocol, used as it is), and the check of step 2.
+  chessfax/protocol, used as it is), and the check of step 2, open Games included.
 - `dueForRenewal`: more than 90 days since the note's `day`.
 - `LOST`, `NOT_USED`: the answers that lose the note, and the answers that did not use it.
 - `ratingText`, `numbersText`, `outcomeText`: what the player reads.
@@ -300,8 +322,11 @@ npm test
   two Games open at once, a settle after each, a settle that fails and is sent again, an unsettled Game
   shown, a renewal after 91 days, a key rotation, a conduct point, a Ticket whose answer is lost after the
   Matchmaker's step, a lost settle, an overdue note, a cancelled Ticket, a note restored from a backup
-  (`note_spent`), a key taken out (`bad_note`), `note_full`, `--unrated`, an unrated Opponent, and a 3.2
-  relay. No note, token or seat secret is printed.
+  (`note_spent`), a key taken out (`bad_note`), `note_full`, `--unrated`, an unrated Opponent, a 3.2
+  relay, an expired rated Ticket settled and replaced by a new rated one, two commands of one phone at
+  once where one settles while the other opens a Ticket with the same note, a Ticket answer with no
+  `token`, the refusals that free `pending`, a request stuck after two refusals, and `--start-over`. No
+  note, token or seat secret is printed.
 - `test/seats.test.js` checks two commands at once in one process, six processes at once, a stale
   lock, the write, the folder and owner checks, a damaged file, and `new` and `redeem` against the
   Seats file.
@@ -379,7 +404,7 @@ them:
 - **Pins.** `gameV` may be `"2.0"` or `"3.0"`, and a `"3.0"` Game is played as a `"2.0"` one.
   `version_mismatch` arises only on an append. The Matchmaker always pins `"2.0"`.
 - **Offer order.** `waitingTimeControls` lists each other Time Control once, by its oldest older
-  Ticket, with no hour grouping and no "nearest days first". Tickets never expire.
+  Ticket, with no hour grouping and no "nearest days first".
 - **Rate limits.** No `429` and no `Retry-After`.
 - **The byte limit.** It counts the bytes it reads. It does not read `Content-Length` first.
 - **The transport.** No HTTPS and no `426 upgrade_required`, no `PrivateToken`, no `4004` close.
@@ -390,7 +415,8 @@ them:
 - **The store of notes.** `NoteStore` follows the model Relay of chessfax/protocol's
   `scripts/rating-vectors.mjs`. Nothing in it is sealed or kept under a keyed hash, and nothing is ever
   deleted: a use is found only until the used note's `day` + 181. The Matchmaker is never full, and keeps
-  every token it opened. Tickets never expire, so only `cancel-find` ends one unpaired. Every Game with a
+  every token it opened. A waiting Ticket expires 7 days after it opened, at the next request the fake
+  relay takes, which writes a rated Ticket's result then. Every Game with a
   Move is judged, so a Game is unrated only when a Ticket had no note or the Game has no Move. The note
   requests are not rate-limited, and no Analytics event is written.
 - **The time rule's Result.** A rated Game closed by `closeByTime()` takes its score from
