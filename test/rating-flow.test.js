@@ -10,6 +10,7 @@ import { join } from "node:path";
 import * as commands from "../src/commands.js";
 import { loadSeats } from "../src/seats.js";
 import { readNote } from "../src/rating.js";
+import { b64u, decode, sign, unb64u } from "../protocol/rating/note.js";
 import { startFakeRelay } from "./fake-relay.js";
 
 const DAY_MS = 86_400_000;
@@ -31,7 +32,8 @@ async function relayFor(options = {}) {
  * A client on [relay]. Its fetch keeps every note and token an answer carries, to check that none is ever
  * printed, and loses the answer of the next request to a path in `lose` after the relay has taken it.
  * `gate(path)` holds its next request to [path] before it reaches the relay, until `release()`;
- * `rewrite.set(path, f)` passes the next answer's body from [path] through f. Two clients with the same
+ * `rewrite.set(path, f)` passes the next answer's body from [path] through f (sync or async); `asked(path)`
+ * counts the requests sent to [path]. Two clients with the same
  * [name] share one Seats file, as two commands of one phone run at once.
  */
 function client(relay, name) {
@@ -39,8 +41,10 @@ function client(relay, name) {
   const lose = new Set();
   const gates = new Map();
   const rewrite = new Map();
+  const counts = new Map();
   const fetchImpl = async (url, init) => {
     const path = new URL(url).pathname;
+    counts.set(path, (counts.get(path) ?? 0) + 1);
     const held = gates.get(path);
     if (held) {
       gates.delete(path);
@@ -52,7 +56,7 @@ function client(relay, name) {
     const change = rewrite.get(path);
     if (change) {
       rewrite.delete(path);
-      text = JSON.stringify(change(JSON.parse(text)));
+      text = JSON.stringify(await change(JSON.parse(text)));
     }
     try {
       const body = JSON.parse(text);
@@ -77,7 +81,8 @@ function client(relay, name) {
     gates.set(path, { reach, released });
     return { reached, release };
   };
-  return { ctx, lines, lose, gate, rewrite, seats, note: () => readNote(seats().rating.note), text: () => lines.join("\n") };
+  const asked = (path) => counts.get(path) ?? 0;
+  return { ctx, lines, lose, gate, rewrite, asked, seats, note: () => readNote(seats().rating.note), text: () => lines.join("\n") };
 }
 
 /** Both clients find an opponent at [days] and are paired with each other: [white, black] with their Game names. */
@@ -356,6 +361,117 @@ test("refusals that do not use the note free the queue, and a request refused ag
   await commands.rating(a.ctx, { startOver: true });
   assert.deepEqual([a.seats().rating.note, a.seats().rating.pending], [null, null]);
   assert.match(a.lines.at(-1), /^You started over: your rating starts again at 1500/);
+});
+
+/** [note] signed again under a key the relay never published, with [kid]. */
+async function forged(note, kid) {
+  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+  return sign({ ...decode(note).note, kid }, pair.privateKey);
+}
+
+/** [note] with one byte of its signature changed. */
+function badSignature(note) {
+  const raw = unb64u(note);
+  raw[raw.length - 7] ^= 1;
+  return b64u(raw);
+}
+
+test("an answer's note that is not well formed, or signed by no listed key, is not kept: the old note stays and the request goes again", async () => {
+  const relay = await relayFor();
+  const a = client(relay, "vic");
+  await commands.find(a.ctx, { days: 3, wait: false });
+  await commands.cancelFind(a.ctx);
+  const held = a.seats().rating.note;
+  const KEYS = "/v3/note/keys";
+
+  a.rewrite.set("/v3/match", (answer) => ({ ...answer, note: answer.note.slice(0, -4) }));
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /not well formed.*/);
+  assert.equal(a.seats().rating.note, held, "the old note stays");
+  assert.equal(a.seats().rating.pending.request, "match", "the request stays to go again");
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.deepEqual(a.note().open, [a.seats().ticket.token], "the resent request got the stored answer");
+  await commands.cancelFind(a.ctx);
+
+  let keys = a.asked(KEYS);
+  const before = a.seats().rating.note;
+  a.rewrite.set("/v3/match", async (answer) => ({ ...answer, note: await forged(answer.note, 200) }));
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /signed by a key it does not list; your note was not replaced/);
+  assert.equal(a.asked(KEYS) - keys, 1, "an unknown kid reads the keys again, once");
+  assert.equal(a.seats().rating.note, before);
+  keys = a.asked(KEYS);
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.equal(a.asked(KEYS), keys, "a listed kid needs no read");
+  assert.deepEqual(a.note().open, [a.seats().ticket.token]);
+  await commands.cancelFind(a.ctx);
+
+  keys = a.asked(KEYS);
+  const kept = a.seats().rating.note;
+  a.rewrite.set("/v3/match", (answer) => ({ ...answer, note: badSignature(answer.note) }));
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /published keys do not sign/);
+  assert.equal(a.asked(KEYS), keys, "a bad signature under a listed kid reads no keys");
+  assert.equal(a.seats().rating.note, kept);
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.deepEqual(a.note().open, [a.seats().ticket.token]);
+  await commands.cancelFind(a.ctx);
+
+  await relay.rotateNoteKey();
+  keys = a.asked(KEYS);
+  const kid = readNote(a.seats().rating.note).kid;
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.equal(a.asked(KEYS) - keys, 1, "a key added within the hour is read once, and its note kept");
+  assert.equal(a.note().kid, kid + 1);
+  assert.equal(a.seats().rating.pending, null);
+});
+
+test("a settle's or a renewal's note must hold exactly the tokens the request leaves", async () => {
+  const relay = await relayFor();
+  const [white, black] = await pairUp(client(relay, "wen"), client(relay, "xia"), 3);
+  const withGame = black.seats().rating.note;
+  await act(white, "move", "e4");
+  black.rewrite.set("/v3/note/settle", (answer) => ({ ...answer, note: withGame }));
+  await act(black, "resign");
+  assert.match(black.text(), /Rating note: the relay answered a rating note whose open Games are not the ones the request leaves/);
+  assert.equal(black.seats().rating.note, withGame);
+  assert.equal(black.seats().rating.pending.request, "settle");
+  await commands.rating(black.ctx);
+  assert.deepEqual([black.note().games, black.note().open], [1, []]);
+
+  clock += 91 * DAY_MS;
+  const settled = black.seats().rating.note;
+  black.rewrite.set("/v3/note/renew", (answer) => ({ ...answer, note: withGame }));
+  await commands.rating(black.ctx);
+  assert.match(black.text(), /open Games are not the ones the request leaves/);
+  assert.equal(black.seats().rating.note, settled);
+  assert.equal(black.seats().rating.pending.request, "renew");
+  await commands.rating(black.ctx);
+  assert.equal(black.seats().rating.pending, null);
+  assert.ok(black.note().day > readNote(settled).day, "the resent renewal was kept");
+});
+
+test("a Ticket request sent again after its Ticket is gone answers waiting with no expiry: the phone reads 404 and settles the token", async () => {
+  const relay = await relayFor();
+  const a = client(relay, "yan");
+  relay.hangUpNextMatch();
+  await assert.rejects(commands.find(a.ctx, { days: 3, wait: false }), /could not reach the relay/);
+  assert.equal(a.seats().rating.pending.request, "match");
+
+  clock += 8 * DAY_MS;
+  const reads = a.asked("/v3/match");
+  a.rewrite.set("/v3/match", (answer) => {
+    assert.deepEqual(Object.keys(answer).sort(), ["note", "status", "token"]);
+    assert.equal(answer.status, "waiting");
+    return answer;
+  });
+  await commands.rating(a.ctx);
+  assert.equal(a.asked("/v3/match") - reads, 2, "the resent POST, then one GET");
+  assert.match(a.text(), /That Ticket had already ended at the relay\./);
+  assert.match(a.text(), /counted a Ticket that ended unpaired \(unrated\)/);
+  assert.equal(a.seats().ticket, null);
+  assert.equal(a.seats().rating.pending, null);
+  assert.deepEqual(a.note().open, [], "the token was settled");
+
+  await commands.find(a.ctx, { days: 3, wait: false });
+  assert.deepEqual(a.note().open, [a.seats().ticket.token], "the next Ticket is rated with a new token");
 });
 
 test("no note, token or seat secret is ever printed", () => {

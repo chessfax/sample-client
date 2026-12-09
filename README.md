@@ -1,7 +1,7 @@
 # ChessFax sample client
 
 A small command-line client for [ChessFax](https://chessfax.com) that speaks protocol 3.4 exactly as
-[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.4.0-rc.1` states it. Read it if
+[chessfax/protocol](https://github.com/chessfax/protocol) tag `v3.4.0-rc.2` states it. Read it if
 you want to write your own client. It speaks 3.1's refusals: when the Relay's referee answers `422`
 `illegal_move`, `wrong_result` or `wrong_hash` to an entry, the client drops the entry, says so in one
 line and never resends it. It speaks 3.2's Contacts: two players who have played make a shared secret
@@ -127,8 +127,8 @@ the Game it becomes, with the matched `rating`. In this order:
    `GET /v3/match` and never sends a `POST` without the note for it, which would open an unrated Ticket in
    place of an expired one.
 2. **Check, then replace.** The note in an answer is checked before it is kept: well formed, signed under a
-   key of `GET /v3/note/keys` (read once an hour, and again when a note names a key the client has not
-   seen), and holding exactly the open Games the request leaves: the presented note's tokens, plus the
+   key of `GET /v3/note/keys` (read once an hour, and read again once when a note names a kid the list
+   lacks; never for any other failure), and holding exactly the open Games the request leaves: the presented note's tokens, plus the
    Ticket's `token` after a Ticket (an answer with a note and no `token` fails), less the settled tokens
    after a settle, the same after a renewal. One write then replaces the note and clears `pending`, as long
    as the Seats file still holds the note the request carried (another command of the phone may have kept
@@ -136,7 +136,10 @@ the Game it becomes, with the matched `rating`. In this order:
 3. **Settle as soon as something ends.** When a read finds a Game with a token closed, or a Ticket with a
    token ends unpaired (`cancel-find`, an expired Ticket), the next settle takes in every result the Relay
    has written, in the Relay's order. When `find` finds its rated Ticket expired (`404 ticket_not_found`),
-   it forgets the Ticket, settles its token, and opens a new rated Ticket. `games`, `show`, a Move and `play` settle at their end.
+   it forgets the Ticket, settles its token, and opens a new rated Ticket. A Ticket request sent again
+   after its Ticket is gone answers `waiting` with a note and a `token` but no `ticketExpiresAt`: the
+   client keeps the note, reads the Ticket with `GET /v3/match`, and on `404 ticket_not_found` forgets it
+   and settles the token. `games`, `show`, a Move and `play` settle at their end.
 4. **Renew after 90 days.** A note more than 90 days old is renewed, so it does not expire at 180.
 5. **The refusals.** `409 note_overdue` (a result unsettled for 30 days) and `409 note_full` (5 open
    Games) on a Ticket: settle, then open the Ticket again. `409 game_not_over` on a settle: nothing has
@@ -325,8 +328,13 @@ npm test
   (`note_spent`), a key taken out (`bad_note`), `note_full`, `--unrated`, an unrated Opponent, a 3.2
   relay, an expired rated Ticket settled and replaced by a new rated one, two commands of one phone at
   once where one settles while the other opens a Ticket with the same note, a Ticket answer with no
-  `token`, the refusals that free `pending`, a request stuck after two refusals, and `--start-over`. No
-  note, token or seat secret is printed.
+  `token`, the refusals that free `pending`, a request stuck after two refusals, and `--start-over`. It
+  also feeds the client answers whose note is not well formed, is signed by a kid the relay never listed
+  (the keys read again exactly once), has a bad signature under a listed kid (no read), or after a settle
+  or a renewal holds other tokens than the request leaves: each time the old note and `pending` stay, and
+  the request sent again gets the good answer. A key added within the hour is read once and kept. A
+  Ticket request sent again after its Ticket expired gets `waiting` with no `ticketExpiresAt`, one
+  `GET /v3/match`, `404`, and an unrated settle. No note, token or seat secret is printed.
 - `test/seats.test.js` checks two commands at once in one process, six processes at once, a stale
   lock, the write, the folder and owner checks, a damaged file, and `new` and `redeem` against the
   Seats file.

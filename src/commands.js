@@ -690,11 +690,12 @@ async function noteKeys(ctx, relay, { fresh = false } = {}) {
   return keys;
 }
 
-/** Checks an answer's note under the published keys, read again once in case a key was added within the hour. */
+/** Checks an answer's note under the published keys, read again once for a kid they do not list (a key added within the hour). */
 async function checkAnswerNote(ctx, relay, text, expect) {
   try {
     return await checkNote(text, await noteKeys(ctx, relay), expect);
-  } catch {
+  } catch (error) {
+    if (!error.unknownKid) throw error;
     return checkNote(text, await noteKeys(ctx, relay, { fresh: true }), expect);
   }
 }
@@ -766,7 +767,26 @@ async function sendPending(ctx) {
     return entries;
   });
   if (settled) ctx.out(`Rating ${ratingText(note)}: counted ${settled.map(settledText).join(", ")}.`);
+  if (pending.request === "match" && answer.status === "waiting" && answer.ticketExpiresAt === undefined) return ticketGone(ctx, relay, pending);
   return answer;
+}
+
+/**
+ * A Ticket request sent again after its Ticket was gone (cancelled, expired, or forgotten after pairing)
+ * answers `waiting` with no `ticketExpiresAt` ("Opening a Ticket with a note"): the note took the token,
+ * whose result is written or will be. The phone reads the Ticket; on `404 ticket_not_found` it forgets it
+ * and settles the token. Returns the Ticket's state when the read finds one, else { gone: true }.
+ */
+async function ticketGone(ctx, relay, pending) {
+  try {
+    return await relay.readTicket({ seatSecret: pending.seatSecret });
+  } catch (error) {
+    if (error.code !== "ticket_not_found") throw error;
+  }
+  await dropTicket(ctx, pending);
+  ctx.out("That Ticket had already ended at the relay.");
+  await settle(ctx);
+  return { gone: true };
 }
 
 /**
@@ -910,6 +930,7 @@ async function openRated(ctx, ticket) {
     }
     const out = await sendPending(ctx);
     if (!out || pending.request !== "match" || pending.seatSecret !== ticket.seatSecret) continue;
+    if (out.gone) throw Object.assign(new Error("the Ticket had already ended"), { code: "ticket_not_found" });
     if (!out.refused) return out;
     const { code } = out.refused;
     if (LOST.has(code)) continue;

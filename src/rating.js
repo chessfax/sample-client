@@ -29,16 +29,21 @@ export function readNote(text) {
 }
 
 /**
- * Checks a note the Relay answered before the phone keeps it: well formed, its `kid` one of [keys]
- * (the `keys` of `GET /v3/note/keys`), its signature good under that key, and, when [open] is given,
- * holding exactly those tokens: the presented note's, plus the Ticket's token after a Ticket, less the
- * settled ones after a settle. Returns its fields, or throws.
+ * Checks a note the Relay answered before the phone keeps it (protocol.md "What the phone does with this
+ * (v3.4)"): well formed, its `kid` one of [keys] (the `keys` of `GET /v3/note/keys`), its signature good
+ * under that key, and, when [open] is given, holding exactly those tokens: the presented note's, plus the
+ * Ticket's token after a Ticket, less the settled ones after a settle, the same after a renewal. Returns
+ * its fields, or throws; the error has `unknownKid` set when only the kid was not listed, the one failure
+ * a fresh read of the keys can cure.
  */
 export async function checkNote(text, keys, { open } = {}) {
   const decoded = decode(text);
   if (decoded.error) throw new Error(`the relay answered a rating note that is not well formed (${decoded.error})`);
   const key = keys.find((k) => k.kid === decoded.note.kid);
-  const raw = key ? unb64u(key.publicKey) : null;
+  if (!key) {
+    throw Object.assign(new Error("the relay answered a rating note signed by a key it does not list; your note was not replaced"), { unknownKid: true });
+  }
+  const raw = unb64u(key.publicKey);
   if (raw?.length !== 32 || !(await verify(decoded, raw))) {
     throw new Error("the relay answered a rating note that its published keys do not sign; your note was not replaced");
   }

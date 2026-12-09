@@ -603,7 +603,11 @@ export async function startFakeRelay({ now = () => Date.now(), ratings = true } 
         const hangUpNow = hangUp;
         hangUp = false;
         const answer = await notes.open(body.note, Buffer.from(key, "hex"), (token, shown) => {
-          if (openedTokens.has(hex(token))) return matchAnswer([...tickets.values()].find((t) => t.token && hex(t.token) === hex(token)));
+          if (openedTokens.has(hex(token))) {
+            // A retry that finishes after its Ticket is gone: "waiting" with no ticketExpiresAt (v3.4).
+            const opened = [...tickets.values()].find((t) => t.token && hex(t.token) === hex(token));
+            return opened ? matchAnswer(opened) : { status: "waiting" };
+          }
           if (tickets.has(key)) return null;
           openedTokens.add(hex(token));
           return matchAnswer(openTicket(key, body.timeControl, token, shown));
